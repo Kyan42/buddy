@@ -32,6 +32,9 @@ struct CompanionPanelView: View {
                 conversationModeRow
                     .padding(.horizontal, 16)
 
+                ClickyProjectPickerRow(companionManager: companionManager, projectStore: companionManager.projectStore)
+                    .padding(.horizontal, 16)
+
                 modelPickerRow
                     .padding(.horizontal, 16)
 
@@ -889,4 +892,44 @@ struct CompanionPanelView: View {
         }
     }
 
+}
+
+/// Which project is on. Its own view, because it follows the project store.
+private struct ClickyProjectPickerRow: View {
+    let companionManager: CompanionManager
+    @ObservedObject var projectStore: ClickyProjectStore
+
+    var body: some View {
+        HStack {
+            Text("Project")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            Menu {
+                Picker("Project", selection: Binding(
+                    get: { projectStore.activeProjectID },
+                    set: { projectStore.setActiveProject(id: $0) }
+                )) {
+                    Text("Off").tag(String?.none)
+                    ForEach(projectStore.projects) { project in
+                        Text(project.name).tag(String?.some(project.id))
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Divider()
+                Button("Edit projects") { companionManager.openProjectsWindow() }
+            } label: {
+                Text(projectStore.activeProject?.name ?? "Off")
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .frame(maxWidth: 190, alignment: .trailing)
+        }
+        .padding(.vertical, 4)
+    }
 }

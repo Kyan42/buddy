@@ -30,6 +30,7 @@ This is a personal project, based on [Clicky](https://github.com/farzaa/clicky) 
 - **Teaches on a whiteboard.** When a picture helps, Buddy opens a floating board and draws diagrams, plots and equations in a hand-drawn style as it explains.
 - **Types code as it explains it.** On the board, line by line. Earlier boards are kept, and you can flip back to them.
 - **Picks up where it left off.** Cut in with a question and Buddy answers it, then finishes what it was explaining. You can turn this off.
+- **Projects.** Give Buddy a goal and your files (PDFs, slides, notes, code). While the project is on, it teaches from them, tells you which page something is on, and remembers where you left off. Say "make a project for my biology class", or use the panel.
 - **Keeps a list of your feedback.** What you tell Buddy about how it works is written down, with what keeps coming up on top.
 - **Reads your Claude Code sessions.** If your question is about work you did in Claude Code, Buddy can read that session for context.
 - **Remembers.** Buddy keeps a short plain-text notes file about you and how you like it to behave. You can open and edit it at any time.
@@ -114,6 +115,7 @@ Build from Xcode, not with `xcodebuild` in a terminal. A terminal build makes ma
 - Your question and the screenshots go to Claude through the Claude Code CLI, under your own account. Nothing else leaves your Mac, unless you turn on the ElevenLabs voice.
 - Audio is transcribed and spoken on device. With hands-free on, the microphone stays open until you turn it off, and Buddy takes a screenshot each time you finish talking.
 - Optional: if you add an ElevenLabs API key to the macOS Keychain, the text of Buddy's replies is sent to ElevenLabs to be spoken, with the on-device voice as the backup. Your microphone audio and screenshots are not sent there. Setup is at the top of `tts-server/pocket_tts_server.py`.
+- While a project is on, the text of its files goes to Claude, and pictures of pages when Buddy looks at them. Buddy only reads files you added.
 - Buddy keeps a diagnostic log, with the screenshots from the last 7 days, in `~/Library/Logs/Clicky/`. It is never uploaded.
 - Memory notes are in `~/.claude/buddy-memory/MEMORY.md`.
 - A Claude Code session is read only when Buddy decides a question needs it, and only its conversation text is sent.

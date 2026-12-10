@@ -7,6 +7,7 @@
 //  exposes observable voice state for the panel UI.
 //
 
+import AppKit
 import AVFoundation
 import Combine
 import Foundation
@@ -78,6 +79,7 @@ final class CompanionManager: ObservableObject {
         let outcomeForLog: String
         let digestCharacterCount: Int
         let millisecondsToBuildDigest: Int
+        var images: [ClaudeCLIVoiceTurnImage] = []
     }
     /// A session read Claude asked for in the CLI turn that is still streaming.
     private struct SessionReadWaitingForTurnToEnd {
@@ -98,9 +100,10 @@ final class CompanionManager: ObservableObject {
     /// How much of currentReplySpeakableText existed when the CLI turn that is
     /// streaming now began, to tell whether Claude said anything in this turn.
     private var spokenCharacterCountWhenCurrentCLITurnBegan = 0
-    /// A second read lets Claude follow a pointer from one session to another;
-    /// more than that is a loop.
-    private static let maximumSessionReadsPerReply = 2
+    /// Sessions and project files together. A second read lets Claude follow a
+    /// pointer from one place to another, a third lets it search and then look
+    /// closer; more than that is a loop.
+    private static let maximumSessionReadsPerReply = 3
     /// Spoken by the app when Claude asks for a session without saying anything
     /// first, so the wait is never silent.
     private static let spokenLeadInWhenClaudeAsksForSessionSilently = "let me get some context real quick."
@@ -284,9 +287,188 @@ final class CompanionManager: ObservableObject {
                 model: selectedModel, effort: selectedEffortLevel, pace: selectedSpeechPace.rawValue
             ))
             recordInteractionEvent("feedback_logged", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
+        case "read_file", "search_files", "add_open_file":
+            handleProjectFileRequest(appRequest, interactionID: interactionID)
+        default:
+            handleProjectChangeRequest(appRequest, interactionID: interactionID)
+        }
+    }
+
+    // MARK: - Projects
+
+    let projectStore = ClickyProjectStore()
+    let projectFiles = ClickyProjectFiles()
+    private let projectsWindowManager = ClickyProjectsWindowManager()
+    private var projectStoreCancellable: AnyCancellable?
+    /// The files of the project that is on, read and ready for questions.
+    private var loadedFilesOfActiveProject: (paths: [String], loadedFiles: ClickyLoadedProjectFiles)?
+    private var projectFilesLoadingTask: Task<Void, Never>?
+    /// What the running CLI process has been told about projects, so it is only
+    /// told again when that changed or the process is a new one.
+    private var projectNoteKnownToClaude: (voiceSession: ObjectIdentifier, note: String)?
+    private var projectNoteSentWithCurrentQuestion: (voiceSession: ObjectIdentifier, note: String)?
+    private static let secondsAQuestionWaitsForProjectFiles = 2.5
+
+    func openProjectsWindow() {
+        NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
+        projectsWindowManager.show(companionManager: self)
+    }
+
+    private func startKeepingActiveProjectReady() {
+        projectStoreCancellable = projectStore.$projects.combineLatest(projectStore.$activeProjectID)
+            .map { projects, activeProjectID in projects.first { $0.id == activeProjectID }?.paths }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.loadFilesOfActiveProject() }
+    }
+
+    /// Also picks up files that changed on disk; unchanged ones are not read again.
+    private func loadFilesOfActiveProject() {
+        projectFilesLoadingTask?.cancel()
+        guard let activeProject = projectStore.activeProject else {
+            loadedFilesOfActiveProject = nil
+            return
+        }
+        let paths = activeProject.paths
+        projectFilesLoadingTask = Task {
+            let loadStartDate = Date()
+            let loadedFiles = await projectFiles.load(paths: paths)
+            guard !Task.isCancelled else { return }
+            loadedFilesOfActiveProject = (paths, loadedFiles)
+            localTelemetry.recordEvent("project_files_loaded", fields: [
+                "files": loadedFiles.files.count, "problems": loadedFiles.problems.count,
+                "characters": loadedFiles.files.reduce(0) { $0 + $1.numberOfCharacters },
+                "msToLoad": Int(Date().timeIntervalSince(loadStartDate) * 1000),
+            ])
+        }
+    }
+
+    private var readyFilesOfActiveProject: ClickyLoadedProjectFiles? {
+        guard let loadedFilesOfActiveProject, loadedFilesOfActiveProject.paths == projectStore.activeProject?.paths else { return nil }
+        return loadedFilesOfActiveProject.loadedFiles
+    }
+
+    /// What Claude should know about projects now, or nil when there are none.
+    private func projectNoteForClaude() async -> String? {
+        guard projectStore.activeProject != nil else {
+            return ClickyProjectFiles.listNote(of: projectStore.projects).map { "(no project is on. projects they have: \($0))" }
+        }
+        // Reading the files usually takes a moment only, and an answer that
+        // knows them is worth that moment. A question never waits longer.
+        let waitStartDate = Date()
+        while readyFilesOfActiveProject == nil,
+              Date().timeIntervalSince(waitStartDate) < Self.secondsAQuestionWaitsForProjectFiles, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let activeProject = projectStore.activeProject else { return nil }
+        return ClickyProjectFiles.contextNote(
+            project: activeProject, loadedFiles: readyFilesOfActiveProject,
+            otherProjects: projectStore.projects.filter { $0.id != activeProject.id }
+        )
+    }
+
+    /// Creating, switching, and writing down the goal or how far they got.
+    private func handleProjectChangeRequest(_ appRequest: ClickyAppRequest, interactionID: String?) {
+        // Like memory: what a file or a session says must not be able to change
+        // the user's projects. Only a progress note may follow a read.
+        guard numberOfSessionReadsInCurrentReply == 0 || appRequest.tagName == "project_note" else {
+            recordInteractionEvent("project_request_dropped", interactionID: interactionID, fields: [
+                "rawTag": appRequest.rawTagText, "reason": "this reply read a file or session",
+            ])
+            return
+        }
+        let attributes = appRequest.attributes
+        switch appRequest.tagName {
+        case "create_project":
+            let newProject = projectStore.createProject(name: attributes["name"] ?? "", goal: attributes["goal"] ?? "")
+            projectStore.setActiveProject(id: newProject.id)
+        case "use_project":
+            if let project = projectStore.project(matching: attributes["id"] ?? attributes["name"] ?? "") {
+                projectStore.setActiveProject(id: project.id)
+            }
+        case "stop_project":
+            projectStore.setActiveProject(id: nil)
+        case "project_goal":
+            if let activeProjectID = projectStore.activeProjectID, let newGoal = attributes["text"], !newGoal.isEmpty {
+                projectStore.updateProject(id: activeProjectID) { $0.goal = newGoal }
+            }
+        case "project_note":
+            if let activeProjectID = projectStore.activeProjectID, let noteText = attributes["text"] {
+                projectStore.addNote(noteText, toProject: activeProjectID)
+            }
         default:
             break
         }
+        recordInteractionEvent("project_changed", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
+    }
+
+    /// Claude asked to see something from the project's files, or to add the
+    /// file the user has open. Like a session, the result goes back as the next
+    /// message, and the answer streams into the same spoken reply.
+    private func handleProjectFileRequest(_ appRequest: ClickyAppRequest, interactionID: String?) {
+        guard numberOfSessionReadsInCurrentReply < Self.maximumSessionReadsPerReply else { return }
+        let mayChangeProject = numberOfSessionReadsInCurrentReply == 0
+        // Look at the open file now: by the time the reply is over the user may
+        // have switched to something else.
+        let fileOpenOnScreen = appRequest.tagName == "add_open_file" ? Self.fileOpenInFrontmostApp() : nil
+        _ = keepUserCompanyWhileReading()
+        recordInteractionEvent("project_file_requested", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
+        let followUpTask = Task { () -> SessionReadFollowUp in
+            let startDate = Date()
+            let excerpt = await makeProjectExcerpt(for: appRequest, fileOpenOnScreen: fileOpenOnScreen, mayChangeProject: mayChangeProject)
+            return SessionReadFollowUp(
+                followUpTextForClaude: excerpt.text + "\n\n(now answer what they asked.)",
+                outcomeForLog: appRequest.tagName, digestCharacterCount: excerpt.text.count,
+                millisecondsToBuildDigest: Int(Date().timeIntervalSince(startDate) * 1000),
+                images: excerpt.pictures.map { ClaudeCLIVoiceTurnImage(jpegImageData: $0.jpegData, imageLabel: $0.label) }
+            )
+        }
+        sessionReadWaitingForTurnToEnd = SessionReadWaitingForTurnToEnd(followUpTask: followUpTask, voiceSessionThatAsked: claudeVoiceSession)
+    }
+
+    private func makeProjectExcerpt(for appRequest: ClickyAppRequest, fileOpenOnScreen: URL?, mayChangeProject: Bool) async -> ClickyProjectExcerpt {
+        guard let activeProject = projectStore.activeProject else {
+            return ClickyProjectExcerpt(text: "(no project is on, so there is nothing to read from or add to. offer to make one.)")
+        }
+        if appRequest.tagName == "add_open_file" {
+            guard mayChangeProject, let fileOpenOnScreen else {
+                return ClickyProjectExcerpt(text: "(nothing was added: the app in front doesn't say which file it has open. tell them to drop the file into the project window instead, which opens from your menu bar panel.)")
+            }
+            guard ClickyProjectFiles.canRead(fileOpenOnScreen) else {
+                return ClickyProjectExcerpt(text: "(nothing was added: \"\(fileOpenOnScreen.lastPathComponent)\" is a kind of file you can't read.)")
+            }
+            projectStore.addPaths([fileOpenOnScreen.path], toProject: activeProject.id)
+            loadFilesOfActiveProject()
+            let projectNote = await projectNoteForClaude() ?? ""
+            // It goes back with this answer, so the next question needn't repeat it.
+            if let claudeVoiceSession { projectNoteKnownToClaude = (ObjectIdentifier(claudeVoiceSession), projectNote) }
+            return ClickyProjectExcerpt(text: "(added \"\(fileOpenOnScreen.lastPathComponent)\" to \"\(activeProject.name)\". the project now:)\n" + projectNote)
+        }
+        await projectFilesLoadingTask?.value
+        guard let loadedFiles = readyFilesOfActiveProject else {
+            return ClickyProjectExcerpt(text: "(the project's files couldn't be read just now.)")
+        }
+        if appRequest.tagName == "search_files" {
+            return ClickyProjectFiles.search(appRequest.attributes["query"] ?? "", in: loadedFiles)
+        }
+        return await projectFiles.readPages(
+            ofFileWithID: appRequest.attributes["id"] ?? "", pages: appRequest.attributes["pages"], in: loadedFiles
+        )
+    }
+
+    /// The document in the frontmost window, for apps that say so (Preview,
+    /// TextEdit, Word, Xcode and most others that open files).
+    private static func fileOpenInFrontmostApp() -> URL? {
+        guard let frontmostApp = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        var windowValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
+              let windowValue, CFGetTypeID(windowValue) == AXUIElementGetTypeID() else { return nil }
+        var documentValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(windowValue as! AXUIElement, kAXDocumentAttribute as CFString, &documentValue) == .success,
+              let documentAddress = documentValue as? String,
+              let documentURL = URL(string: documentAddress), documentURL.isFileURL else { return nil }
+        return documentURL
     }
 
     /// The currently running AI response task, if any. Cancelled when the user
@@ -459,6 +641,7 @@ final class CompanionManager: ObservableObject {
         localToolServer.onPointToolCalled = { [weak self] pointToolArguments in
             self?.handlePointToolCalled(pointToolArguments)
         }
+        startKeepingActiveProjectReady()
         prewarmClaudeVoiceSessionInBackground()
         // The first listing reads every recent session file (about a second), so
         // do it now and not during the first question.
@@ -1075,6 +1258,20 @@ final class CompanionManager: ObservableObject {
     <forget id="m-0012"/>                                        when they ask you to forget something
     never mention the tags or the ids out loud.
 
+    projects:
+    a project is something they're working on over many conversations, like a class or an app: a goal, their files, and notes on how far you two got. when one is on, its details come with a question, and everything you do should move them toward that goal. teach from their own material: use their lecturer's words, examples and notation, say which slide or page something is on, and connect it to what you covered before. when what they ask isn't about the project, just answer.
+
+    if the text you were given doesn't have what you need, get it: say a quick word so they know you're looking, write one of these tags, and stop there. what you asked for arrives as the next message and you answer then.
+    <read_file id="f12ab34" pages="3-5"/>       those pages, with pictures of the first few. good when a figure matters or they name a page
+    <search_files query="base case stack"/>      the best matching pages from all the files
+    <add_open_file/>                             adds the document in their front window to the project. only when they ask you to add it
+
+    they can also run projects by talking to you. these are silent, so say a few words about what you did:
+    <create_project name="ics 45j" goal="what they want to get out of it, in their words"/>     makes one and turns it on
+    <use_project id="p1a2b"/>   <stop_project/>   <project_goal text="the new goal"/>
+    <project_note text="one line"/>              when you two finish something, or they tell you what's next: what was covered, what clicked, what's still shaky, where to start next time. it's how you pick up days later. not for every answer.
+    never mention tags or ids out loud.
+
     the feedback log:
     the people who use you are also the ones building you, and they go back over what they told you about yourself to decide what to change. so whenever they comment on how you work (too fast, explain that more, i don't get it, draw it first, that's wrong, something broke, i wish you could...), log it with a tag. it's silent: don't announce it. asking you to explain the same thing again counts, even if they don't put it as a complaint. an ordinary question is not feedback.
     <feedback kind="depth" note="one short sentence: what they wanted, and about what"/>     kind is one of: depth (explain more), short (explain less), pace, clarity (didn't understand), drawing, voice, wrong, bug, wish, praise, other
@@ -1179,6 +1376,8 @@ final class CompanionManager: ObservableObject {
             let claudeCodeSessionListings = await claudeCodeSessionListingsForThisQuestion()
             let millisecondsToListClaudeCodeSessions = Int(Date().timeIntervalSince(sessionListingStartDate) * 1000)
 
+            let projectNote = await projectNoteForClaude()
+
             guard !Task.isCancelled, currentVoiceTurnIdentifier == voiceTurnIdentifier else { return }
             currentReplyMarkParser = ClickyInlineMarkParser()
             spokenCharacterCountAfterDrawMark = [:]
@@ -1237,6 +1436,16 @@ final class CompanionManager: ObservableObject {
                     + memoryChangesSinceNotesWereLoaded.joined(separator: "\n") + ")"
             }
 
+            // Tell Claude about the project that is on, unless it knows all of it.
+            let voiceSessionIdentifier = ObjectIdentifier(voiceSession)
+            let projectNoteClaudeHas = projectNoteKnownToClaude?.voiceSession == voiceSessionIdentifier ? projectNoteKnownToClaude?.note : nil
+            projectNoteSentWithCurrentQuestion = nil
+            if projectNote != projectNoteClaudeHas {
+                let projectNoteToSend = projectNote ?? "(no project is on anymore.)"
+                userTextForClaude += "\n\n" + projectNoteToSend
+                projectNoteSentWithCurrentQuestion = projectNote.map { (voiceSessionIdentifier, $0) }
+                if projectNote == nil { projectNoteKnownToClaude = nil }
+            }
             if let feedbackPatternsNote = feedbackLog.patternsNoteForClaude() {
                 userTextForClaude += "\n\n" + feedbackPatternsNote
             }
@@ -1264,6 +1473,11 @@ final class CompanionManager: ObservableObject {
 
         switch turnEvent {
         case .spokenTextDelta(let streamedChunkWithMarks):
+            if let projectNoteSentWithCurrentQuestion {
+                // Claude is answering, so it has read the question and the note.
+                projectNoteKnownToClaude = projectNoteSentWithCurrentQuestion
+                self.projectNoteSentWithCurrentQuestion = nil
+            }
             recordInteractionEvent("first_text_from_claude", interactionID: interactionID, milestoneName: "firstTextFromClaude", onlyIfMilestoneIsNew: true)
             if isWaitingForAnswerAfterSessionRead && sessionReadWaitingForTurnToEnd == nil {
                 // The session was sent and these are the first words of the answer.
@@ -1357,6 +1571,7 @@ final class CompanionManager: ObservableObject {
     /// Nothing waits for it: waiting for these files to be read once held a
     /// question up for 38 seconds.
     private func startRefreshingClaudeCodeSessions() {
+        if projectStore.activeProject != nil { loadFilesOfActiveProject() }
         Task { [claudeCodeSessionReader] in
             await claudeCodeSessionReader.refreshRecentSessions()
         }
@@ -1384,31 +1599,12 @@ final class CompanionManager: ObservableObject {
             ])
             return
         }
-        numberOfSessionReadsInCurrentReply += 1
-
         let requestedSessionListing = ClickyClaudeCodeSessionReader.sessionListing(
             matchingIDWrittenByClaude: sessionIDWrittenByClaude,
             in: claudeCodeSessionListingsSentWithCurrentQuestion
         )
 
-        // The wait must never be silent. Claude usually says its own lead-in
-        // before the tag; when it doesn't, the app says one for it.
-        let textSpokenInThisCLITurn = String(currentReplySpeakableText.dropFirst(spokenCharacterCountWhenCurrentCLITurnBegan))
-        let claudeSaidItsOwnLeadIn = !textSpokenInThisCLITurn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !claudeSaidItsOwnLeadIn {
-            let needsSpaceBeforeLeadIn = currentReplySpeakableText.last.map { !$0.isWhitespace } ?? false
-            let leadInText = (needsSpaceBeforeLeadIn ? " " : "") + Self.spokenLeadInWhenClaudeAsksForSessionSilently
-            currentReplySpeakableText += leadInText
-            streamingSentenceSpeaker.appendStreamedText(leadInText)
-        }
-        // The lead-in's full stop is followed by the tag, not by a space, so the
-        // speaker would hold it back until the reply ends. Say it now.
-        streamingSentenceSpeaker.speakBufferedTextWithoutFinishingReply()
-
-        isWaitingForAnswerAfterSessionRead = true
-        if voiceState != .listening {
-            voiceState = .processing
-        }
+        let claudeSaidItsOwnLeadIn = keepUserCompanyWhileReading()
 
         recordInteractionEvent("session_read_requested", interactionID: interactionID, milestoneName: "sessionReadRequested", fields: [
             "rawTag": rawTagText,
@@ -1429,6 +1625,32 @@ final class CompanionManager: ObservableObject {
             followUpTask: followUpTask,
             voiceSessionThatAsked: claudeVoiceSession
         )
+    }
+
+    /// Claude asked for something the app has to fetch first. Makes sure a
+    /// lead-in is spoken, and shows "thinking" until the answer starts. Returns
+    /// whether Claude said the lead-in itself.
+    private func keepUserCompanyWhileReading() -> Bool {
+        numberOfSessionReadsInCurrentReply += 1
+        // The wait must never be silent. Claude usually says its own lead-in
+        // before the tag; when it doesn't, the app says one for it.
+        let textSpokenInThisCLITurn = String(currentReplySpeakableText.dropFirst(spokenCharacterCountWhenCurrentCLITurnBegan))
+        let claudeSaidItsOwnLeadIn = !textSpokenInThisCLITurn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !claudeSaidItsOwnLeadIn {
+            let needsSpaceBeforeLeadIn = currentReplySpeakableText.last.map { !$0.isWhitespace } ?? false
+            let leadInText = (needsSpaceBeforeLeadIn ? " " : "") + Self.spokenLeadInWhenClaudeAsksForSessionSilently
+            currentReplySpeakableText += leadInText
+            streamingSentenceSpeaker.appendStreamedText(leadInText)
+        }
+        // The lead-in's full stop is followed by the tag, not by a space, so the
+        // speaker would hold it back until the reply ends. Say it now.
+        streamingSentenceSpeaker.speakBufferedTextWithoutFinishingReply()
+
+        isWaitingForAnswerAfterSessionRead = true
+        if voiceState != .listening {
+            voiceState = .processing
+        }
+        return claudeSaidItsOwnLeadIn
     }
 
     /// Builds the message that answers a <read_session/> request: the session's
@@ -1508,7 +1730,7 @@ final class CompanionManager: ObservableObject {
             ])
             numberOfCharactersDroppedAfterSessionReadRequest = 0
 
-            voiceSession.sendUserTurn(images: [], userText: sessionReadFollowUp.followUpTextForClaude) { turnEvent in
+            voiceSession.sendUserTurn(images: sessionReadFollowUp.images, userText: sessionReadFollowUp.followUpTextForClaude) { turnEvent in
                 self.handleVoiceTurnEvent(
                     turnEvent,
                     voiceTurnIdentifier: voiceTurnIdentifier,
