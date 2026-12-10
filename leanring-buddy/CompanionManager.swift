@@ -235,6 +235,11 @@ final class CompanionManager: ObservableObject {
     /// Something the user said that got no answer because they went on talking.
     /// It is put in front of what they say next, as one question.
     private var transcriptLeftUnanswered: String?
+    /// Every mark of the current reply with the place in the spoken text where
+    /// it belongs, and which of them were reached. After an interruption this
+    /// gives back the part that was never said or drawn.
+    private var marksInCurrentReply: [(characterOffset: Int, mark: ClickyParsedScreenMark)] = []
+    private var markNumbersReachedInCurrentReply: Set<Int> = []
     /// Tells Claude with the next question that it was cut off, and where.
     private var interruptionNoteForNextQuestion: String?
     /// Claude answered with <stay_quiet/>.
@@ -248,6 +253,41 @@ final class CompanionManager: ObservableObject {
 
     /// How many past exchanges are carried into a fresh CLI process as text.
     private static let maximumExchangesInConversationHistory = 30
+
+    /// After the user cuts in with a question, whether Buddy answers it and then
+    /// goes on with the explanation and drawings it hadn't got to. Persisted.
+    @Published private(set) var resumesAfterInterruptions: Bool =
+        UserDefaults.standard.object(forKey: "resumesAfterInterruptions") as? Bool ?? true
+
+    func setResumesAfterInterruptions(_ shouldResume: Bool) {
+        resumesAfterInterruptions = shouldResume
+        UserDefaults.standard.set(shouldResume, forKey: "resumesAfterInterruptions")
+    }
+
+    /// What the user tells Buddy about Buddy, as a list to come back to.
+    private let feedbackLog = ClickyFeedbackLog()
+
+    func openFeedbackLogFile() {
+        feedbackLog.createReadableFile()
+        NSWorkspace.shared.open(feedbackLog.readableFileURL)
+    }
+
+    /// Claude wrote a tag that asks the app to do something.
+    private func handleAppRequest(_ appRequest: ClickyAppRequest, interactionID: String?) {
+        switch appRequest.tagName {
+        case "feedback":
+            let note = appRequest.attributes["note"] ?? ""
+            guard !note.isEmpty else { return }
+            feedbackLog.add(ClickyFeedbackEntry(
+                date: Date(), kind: appRequest.attributes["kind"] ?? "other", note: note,
+                userSaid: transcriptOfQuestionBeingAnswered,
+                model: selectedModel, effort: selectedEffortLevel, pace: selectedSpeechPace.rawValue
+            ))
+            recordInteractionEvent("feedback_logged", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
+        default:
+            break
+        }
+    }
 
     /// The currently running AI response task, if any. Cancelled when the user
     /// speaks again so a new response can begin immediately.
@@ -373,6 +413,9 @@ final class CompanionManager: ObservableObject {
         boardPanelManager.prepareBoardInBackground()
         boardPanelManager.onBoardClosedByUser = { [weak self] in
             self?.localTelemetry.recordEvent("board_closed_by_user", fields: [:])
+        }
+        boardPanelManager.onBoardContentReplaced = { [weak self] in
+            self?.forgetBoardClaudeSawInScreenshot()
         }
         boardPanelManager.onBoardWindowFrameChanged = { [weak self] boardWindowFrame in
             self?.handleBoardWindowFrameChanged(boardWindowFrame)
@@ -808,9 +851,24 @@ final class CompanionManager: ObservableObject {
                 assistantResponse: sentencesHeard.joined(separator: " ") + " (they interrupted you here)"
             )
         }
-        if let lastSentenceHeard = sentencesHeard.last {
-            interruptionNoteForNextQuestion = "(they cut in while you were saying: \"\(lastSentenceHeard)\" they did not hear anything you wrote after that. answer what they say now, and only go back to the rest if they want it.)"
+        guard let lastSentenceHeard = sentencesHeard.last else { return }
+        var interruptionNote = "(they cut in while you were saying: \"\(lastSentenceHeard)\""
+        if let partNotReached = ClickyInterruptedReply.partNotReached(
+            replyText: currentReplySpeakableText,
+            sentencesHeard: sentencesHeard,
+            boardMarks: marksInCurrentReply.filter { $0.mark.kind == .draw || $0.mark.kind == .board }.map {
+                (characterOffset: $0.characterOffset, rawTagText: $0.mark.rawTagText,
+                 wasReached: markNumbersReachedInCurrentReply.contains($0.mark.markNumberInReply))
+            }
+        ) {
+            interruptionNote += " they did not hear or see this part of what you wrote:\n\(partNotReached)\n"
+            interruptionNote += resumesAfterInterruptions
+                ? "answer what they say now first. then pick up where you left off and finish that part, on the same board, adjusted to what they just said. don't start over, and don't repeat what they already heard. leave it if they changed the subject, asked you to stop, or want it explained another way.)"
+                : "answer what they say now, and only go back to that part if they ask for it.)"
+        } else {
+            interruptionNote += " that was the end of it. just answer what they say now.)"
         }
+        interruptionNoteForNextQuestion = interruptionNote
     }
 
     private func appendToConversationHistory(userTranscript: String, assistantResponse: String) {
@@ -969,7 +1027,7 @@ final class CompanionManager: ObservableObject {
     you also have a board: a whiteboard window on their screen (you'll see it in the screenshot when it's open) where you draw your own pictures. it's for the moments when an idea is easier to see than to hear: a shape and its parts, how the pieces of a system connect, a process step by step, the graph of a function, an equation worked through. when a picture would help them understand, build it on the board as you explain, one piece per idea, so the drawing grows with your words and each part appears as you talk about it. aim for what a good teacher sketches on a whiteboard: a few clear shapes and short labels, laid out with room to breathe, not a poster. when a picture wouldn't add anything (a quick fact, where something is on their screen, small talk), leave the board alone. it stays up between turns, so you can come back to it, add to it, or start a fresh one when the topic changes. the pen and the board work together: the pen connects your words to what's on their screen, the board shows what you draw yourself.
 
     board syntax (strict, the app parses it):
-    - <board title="2-5 words"/> opens a fresh, empty board, replacing the old one. put it right before the words that introduce the picture.
+    - <board title="2-5 words"/> opens a fresh, empty board. put it right before the words that introduce the picture. the old board isn't lost: they can flip back to it with the arrows on the window, and <board show="2"/> brings back board 2 exactly as it was (you're told which boards there are).
     - <draw>...</draw> holds a short javascript snippet that draws on the board. like the pen, put it right before the words it goes with: it runs when your voice reaches it, and what it draws appears over the rest of that sentence. a <draw> with no board open opens one.
     - one idea per snippet (one to five calls). snippets run in order and share names: assign without let/const (tri = polygon(...)) to use something in a later snippet, even in a later turn.
     - board space is 1000 wide by 625 tall, origin top-left, y grows down; points are [x, y]. keep about 40 clear around the edges, and plan the whole layout before the first snippet so later pieces have room.
@@ -990,12 +1048,18 @@ final class CompanionManager: ObservableObject {
     brace(from, to, "words")                                  bulges to the right of from->to (below a left-to-right brace)
     connect(partA, partB, {label, curve, color})             an arrow between the edges of two parts
     table([x,y], [["x","y"],[1,2]], {size})                  cells written as $...$ are math
+    c = code([x,y], "first lines", {title: "Triangle.java", size})   a code editor that types itself while you talk, size 24. separate lines with \\n and indent with spaces. then c.type("next lines") types on below, c.focus(2) or c.focus(2, 4) lights up the lines you're talking about (c.focus() lets go), c.replace(3, "new line") retypes a line, and c.line(2) is something you can highlight, label or draw an arrow to
     highlight(part or [x,y,w,h], {color}), erase(part), clear()
     g = axes({x: [min,max], y: [min,max], box: [x,y,w,h], labels: {x: "time", y: "speed"}, grid}) -> g.plot(x => x*x, {color, label, from, to}), g.point(x, y, {label, guides}), g.shade(top, bottom, from, to), g.vline(x), g.hline(y), g.at(x, y) gives a board point
     helpers: mid(a, b), lerp(a, b, t), polar(center, r, degrees)
     colors: ink (the default), accent (blue), red, green, orange, purple, grey. use color to tie things together (a term in an equation and the side of the shape it stands for), not to decorate.
 
     example (they asked why a² + b² = c² works): "<board title="Pythagorean theorem"/>picture a right triangle. <draw>tri = polygon([[140,470],[460,470],[140,230]]); rightAngle([140,470],[460,470],[140,230])</draw>this corner is exactly ninety degrees. <draw>label(tri.side(0), "a", {color: "accent"}); label(tri.side(2), "b", {color: "green"})</draw>the two sides that make the corner are a and b, <draw>label(tri.side(1), "c", {color: "red"})</draw>and the long side across from it is c. <draw>math([560,300], "{\\\\color{#3380FF}a}^2 + {\\\\color{#2F9E44}b}^2 = {\\\\color{#E03131}c}^2", {size: 40})</draw>the rule says a squared plus b squared always equals c squared."
+
+    code on the board:
+    when you talk about code, write it: real code in a code() editor, never words in text(). what makes it land is watching it get written by someone who says what each bit is for. so type one line or one small piece, talk about that piece, then type the next, focusing lines as you come back to them. leave room beside the editor for a picture of what the code does, and say the numbers as they change when you trace through it.
+
+    example: "<board title="Area of a triangle"/><draw>c = code([50,50], "int area(int n) {", {title: "Triangle.java"})</draw>we need a method that takes the width. <draw>c.type("  if (n == 1) return 1;"); c.focus(2)</draw>first, the easy case: a triangle of width one is a single square, so the answer is one."
 
     their claude code sessions:
     the user does much of their work with claude code, in long sessions where one screenshot shows only the last few paragraphs. each turn comes with a short list of their recent sessions, and the title at the top of a claude window tells you which one is on screen. you can ask to read one: it gives you that session's summary and recent conversation. ask when a good answer depends on what was said there: they're asking about something in a claude conversation that was set up earlier than what's visible (a term, a plan, a decision, "this task"), they wonder whether you have the context, or they mention another session or earlier work. answering from the screenshot alone in those moments gives a generic guess where they wanted the specifics of their own project. to ask, say a quick word so they know you're looking, then write <read_session id="ID"/> with the id from the list, and stop there: end your reply right after the tag. the session arrives as the next message and you answer then. never mention the tag out loud. when the question is about something else on screen, or general knowledge, or you've already read that session in this conversation, just answer.
@@ -1010,6 +1074,10 @@ final class CompanionManager: ObservableObject {
     <remember replaces="m-0012">the new line</remember>          when a note is out of date, replace it by its id
     <forget id="m-0012"/>                                        when they ask you to forget something
     never mention the tags or the ids out loud.
+
+    the feedback log:
+    the people who use you are also the ones building you, and they go back over what they told you about yourself to decide what to change. so whenever they comment on how you work (too fast, explain that more, i don't get it, draw it first, that's wrong, something broke, i wish you could...), log it with a tag. it's silent: don't announce it. asking you to explain the same thing again counts, even if they don't put it as a complaint. an ordinary question is not feedback.
+    <feedback kind="depth" note="one short sentence: what they wanted, and about what"/>     kind is one of: depth (explain more), short (explain less), pace, clarity (didn't understand), drawing, voice, wrong, bug, wish, praise, other
     """
 
     // MARK: - AI Response Pipeline
@@ -1116,6 +1184,9 @@ final class CompanionManager: ObservableObject {
             spokenCharacterCountAfterDrawMark = [:]
             drawMarkNumbersStillCountingSpokenCharacters = []
             currentReplySpeakableText = ""
+            marksInCurrentReply = []
+            markNumbersReachedInCurrentReply = []
+            boardPanelManager.drawOnShownBoardFromNowOn()
             currentReplyFirstAudioDate = nil
             claudeCodeSessionListingsSentWithCurrentQuestion = claudeCodeSessionListings
             sessionReadWaitingForTurnToEnd = nil
@@ -1164,6 +1235,10 @@ final class CompanionManager: ObservableObject {
             if !memoryChangesSinceNotesWereLoaded.isEmpty {
                 userTextForClaude += "\n\n(changes to your memory notes since they were loaded:\n"
                     + memoryChangesSinceNotesWereLoaded.joined(separator: "\n") + ")"
+            }
+
+            if let feedbackPatternsNote = feedbackLog.patternsNoteForClaude() {
+                userTextForClaude += "\n\n" + feedbackPatternsNote
             }
 
             voiceSession.sendUserTurn(images: turnImages, userText: userTextForClaude) { turnEvent in
@@ -1645,6 +1720,7 @@ final class CompanionManager: ObservableObject {
                     "rawTag": parsedMark.rawTagText,
                     "characterOffsetInSpokenReply": currentReplySpeakableText.count,
                 ])
+                marksInCurrentReply.append((characterOffset: currentReplySpeakableText.count, mark: parsedMark))
                 streamingSentenceSpeaker.appendMarkAtCurrentTextPosition(parsedMark)
             case .droppedTag(let rawTagText, let reason):
                 recordInteractionEvent("mark_dropped", interactionID: interactionID, fields: [
@@ -1659,6 +1735,8 @@ final class CompanionManager: ObservableObject {
                 )
             case .memoryWriteRequest(let memoryWriteRequest, let rawTagText):
                 handleMemoryWriteRequest(memoryWriteRequest, rawTagText: rawTagText, interactionID: interactionID)
+            case .appRequest(let appRequest):
+                handleAppRequest(appRequest, interactionID: interactionID)
             case .stayQuietRequest:
                 didClaudeStayQuietInCurrentReply = true
                 recordInteractionEvent("stayed_quiet", interactionID: interactionID)
@@ -1675,6 +1753,7 @@ final class CompanionManager: ObservableObject {
         // after the reply's last word still draws.
         let isBoardMark = reachedMark.kind == .board || reachedMark.kind == .draw
         guard isReplyBeingSpokenWithPen || isBoardMark else { return }
+        markNumbersReachedInCurrentReply.insert(reachedMark.markNumberInReply)
 
         var markFiredFields: [String: Any] = [
             "markNumber": reachedMark.markNumberInReply,
@@ -1838,6 +1917,14 @@ final class CompanionManager: ObservableObject {
         if reachedMark.kind == .board {
             // A fresh board replaces whatever the screenshot showed on the old one.
             forgetBoardClaudeSawInScreenshot()
+            if let boardNumberToShow = reachedMark.boardNumberToShow {
+                if !boardPanelManager.showKeptBoard(number: boardNumberToShow, willDrawOnIt: true) {
+                    recordInteractionEvent("mark_dropped", interactionID: currentInteractionID, fields: [
+                        "rawTag": reachedMark.rawTagText, "reason": "there is no board with that number",
+                    ])
+                }
+                return
+            }
             boardPanelManager.showNewBoard(title: reachedMark.label)
             var boardShownFields = markFiredFields
             boardShownFields["title"] = reachedMark.label ?? ""

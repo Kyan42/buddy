@@ -12,6 +12,7 @@ func describe(_ outputs: [ClickyInlineMarkParserOutput]) -> (text: String, event
         case .mark(let mark): events.append("mark#\(mark.markNumberInReply) \(mark.kind.rawValue) at char \(text.count) box=\(String(describing: mark.screenshotBox)) a=\(String(describing: mark.screenshotPointA)) b=\(String(describing: mark.screenshotPointB)) label=\(mark.label ?? "-") code=\(mark.drawSnippetCode ?? "-")")
         case .droppedTag(let raw, let reason): events.append("dropped at char \(text.count): \(reason) [\(raw.prefix(30))]")
         case .sessionReadRequest(let sessionID, let raw): events.append("session read request at char \(text.count): id=\(sessionID) [\(raw)]")
+        case .appRequest(let request): events.append("app request at char \(text.count): \(request.tagName) \(request.attributes.sorted { $0.key < $1.key })")
         case .stayQuietRequest: events.append("stay quiet at char \(text.count)")
         case .memoryWriteRequest(let request, let raw): events.append("memory write at char \(text.count): \(request) [\(raw.prefix(40))]")
         }

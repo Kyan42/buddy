@@ -84,6 +84,16 @@ nonisolated struct ClickyParsedScreenMark: Sendable, Equatable {
     let screenNumber: Int?
     /// For draw: the JavaScript snippet to run on the board.
     var drawSnippetCode: String? = nil
+    /// For board: bring back this earlier board instead of starting a new one.
+    var boardNumberToShow: Int? = nil
+}
+
+/// A tag that asks the app to do something, as a name and its attributes. The
+/// app decides what each one means (CompanionManager.handleAppRequest).
+nonisolated struct ClickyAppRequest: Sendable, Equatable {
+    let tagName: String
+    let attributes: [String: String]
+    let rawTagText: String
 }
 
 nonisolated enum ClickyInlineMarkParserOutput: Sendable, Equatable {
@@ -94,6 +104,8 @@ nonisolated enum ClickyInlineMarkParserOutput: Sendable, Equatable {
     case sessionReadRequest(sessionIDWrittenByClaude: String, rawTagText: String)
     /// Claude asked to save, replace or forget a note in its long-term memory.
     case memoryWriteRequest(ClickyMemoryWriteRequest, rawTagText: String)
+    /// Claude asked the app for something else: to log feedback, for example.
+    case appRequest(ClickyAppRequest)
     /// Claude decided that what the open microphone heard wasn't meant for it.
     case stayQuietRequest
 }
@@ -104,13 +116,16 @@ nonisolated struct ClickyInlineMarkParser {
     static let rememberTagName = "remember"
     static let forgetTagName = "forget"
     static let stayQuietTagName = "stay_quiet"
-    static let recognizedTagNames = [
+    static let appRequestTagNames = ["feedback"]
+    static let recognizedTagNames = appRequestTagNames + [
         "point", "circle", "underline", "highlight", "arrow", "clear", "board", "draw",
         sessionReadRequestTagName, rememberTagName, forgetTagName, stayQuietTagName,
     ]
 
     /// Tags longer than this are assumed to be broken and dropped.
     private static let maximumTagLength = 300
+    /// App requests carry whole sentences in their attributes.
+    private static let maximumAppRequestTagLength = 900
     /// A drawing snippet longer than this is assumed to be runaway output and dropped.
     private static let maximumDrawSnippetLength = 4000
     private static let drawClosingTag = "</draw>"
@@ -195,9 +210,9 @@ nonisolated struct ClickyInlineMarkParser {
                 } else if character == ">" {
                     flushPendingSpeakableText()
                     outputs.append(completeTag(collectedTextIncludingCharacter))
-                } else if collectedTextIncludingCharacter.count > Self.maximumTagLength {
+                } else if collectedTextIncludingCharacter.count > Self.maximumLength(ofTag: collectedTextIncludingCharacter) {
                     flushPendingSpeakableText()
-                    outputs.append(.droppedTag(rawTagText: collectedTextIncludingCharacter, reason: "tag longer than \(Self.maximumTagLength) characters"))
+                    outputs.append(.droppedTag(rawTagText: collectedTextIncludingCharacter, reason: "tag longer than \(Self.maximumLength(ofTag: collectedTextIncludingCharacter)) characters"))
                     parsingState = .readingText
                 } else {
                     parsingState = .readingTag(collectedText: collectedTextIncludingCharacter)
@@ -263,6 +278,11 @@ nonisolated struct ClickyInlineMarkParser {
     }
 
     // MARK: - Tag recognition
+
+    private static func maximumLength(ofTag tagText: String) -> Int {
+        let tagName = tagText.dropFirst().prefix(while: { $0 != " " && $0 != "/" && $0 != ">" && $0 != "\n" })
+        return appRequestTagNames.contains(String(tagName)) ? maximumAppRequestTagLength : maximumTagLength
+    }
 
     private static func couldStillBecomeTagName(_ textAfterOpeningBracket: String) -> Bool {
         return recognizedTagNames.contains { $0.hasPrefix(textAfterOpeningBracket) }
@@ -334,6 +354,11 @@ nonisolated struct ClickyInlineMarkParser {
         let tagName = fullTagText.dropFirst().prefix(while: { $0 != " " && $0 != "/" && $0 != ">" && $0 != "\n" })
         if tagName == Self.sessionReadRequestTagName {
             return Self.parseSessionReadRequest(fromFullTagText: fullTagText)
+        }
+        if Self.appRequestTagNames.contains(String(tagName)) {
+            return .appRequest(ClickyAppRequest(
+                tagName: String(tagName), attributes: Self.attributes(inFullTagText: fullTagText), rawTagText: fullTagText
+            ))
         }
         if tagName == Self.stayQuietTagName {
             return .stayQuietRequest
@@ -462,7 +487,8 @@ nonisolated struct ClickyInlineMarkParser {
             return .success(ClickyParsedScreenMark(
                 markNumberInReply: nextMarkNumber, kind: .board, rawTagText: fullTagText,
                 screenshotPointA: nil, screenshotPointB: nil,
-                screenshotBox: nil, label: attributes["title"], screenNumber: nil
+                screenshotBox: nil, label: attributes["title"], screenNumber: nil,
+                boardNumberToShow: attributes["show"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             ))
 
         case .draw:

@@ -32,6 +32,9 @@ struct ClickyBoardStepResult {
 /// The title shown in the board's title bar (observed by the SwiftUI title bar).
 @MainActor
 final class ClickyBoardTitleBarState: ObservableObject {
+    /// Which of the kept boards is showing, counted from 1.
+    @Published var positionOfBoard = 1
+    @Published var numberOfBoards = 0
     @Published var boardTitle: String = ClickyBoardPanelManager.untitledBoardTitle
 }
 
@@ -61,6 +64,24 @@ final class ClickyBoardPanelManager: NSObject {
     /// Every snippet that ran on the current board, in order. Sent back to Claude
     /// each turn so it knows what's already drawn (and which names it assigned).
     private(set) var drawSnippetsOnCurrentBoard: [String] = []
+
+    /// A board that was drawn earlier (or the current one), kept as its snippets
+    /// so it can be drawn again.
+    private struct KeptBoard {
+        let number: Int
+        let title: String?
+        var snippets: [String] = []
+    }
+    private var keptBoards: [KeptBoard] = []
+    private var numberOfBoardShown: Int?
+    /// The board the reply being spoken draws on. If the user looks back at an
+    /// older board meanwhile, the next drawing returns to this one.
+    private var numberOfBoardBeingDrawnOn: Int?
+    private var nextBoardNumber = 1
+    private static let maximumBoardsKept = 12
+
+    /// Called when a different board's drawing was put in the window.
+    var onBoardContentReplaced: (() -> Void)?
 
     /// Called when the user closes the board with its close button.
     var onBoardClosedByUser: (() -> Void)?
@@ -123,7 +144,9 @@ final class ClickyBoardPanelManager: NSObject {
 
         let titleBarHostingView = NSHostingView(rootView: ClickyBoardTitleBarView(
             titleBarState: titleBarState,
-            onCloseClicked: { [weak self] in self?.closeBoardBecauseUserClickedClose() }
+            onCloseClicked: { [weak self] in self?.closeBoardBecauseUserClickedClose() },
+            onEarlierClicked: { [weak self] in self?.showNeighborOfShownBoard(stepsForward: -1) },
+            onLaterClicked: { [weak self] in self?.showNeighborOfShownBoard(stepsForward: 1) }
         ))
 
         let boardWebView = makeBoardWebView()
@@ -213,18 +236,68 @@ final class ClickyBoardPanelManager: NSObject {
 
     // MARK: - Showing and drawing
 
-    /// Wipes the board, sets its title and brings it on screen (without
+    /// Starts a fresh board, sets its title and brings it on screen (without
     /// activating Clicky or taking focus from the user's app).
     func showNewBoard(title: String?) {
         prepareBoardInBackground()
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        currentBoardTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
-        titleBarState.boardTitle = currentBoardTitle ?? Self.untitledBoardTitle
-        drawSnippetsOnCurrentBoard = []
+        // A board nothing was drawn on is not worth keeping.
+        keptBoards.removeAll { $0.snippets.isEmpty }
+        keptBoards.append(KeptBoard(number: nextBoardNumber, title: (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil))
+        if keptBoards.count > Self.maximumBoardsKept { keptBoards.removeFirst() }
+        numberOfBoardBeingDrawnOn = nextBoardNumber
+        nextBoardNumber += 1
+        makeShownBoard(keptBoards[keptBoards.count - 1])
         runWhenBoardPageIsReady { [weak self] in
             self?.boardWebView?.callAsyncJavaScript("clickyBoard.newBoard({})", arguments: [:], in: nil, in: .page) { _ in }
         }
         bringBoardOnScreen()
+    }
+
+    /// Puts an earlier board back in the window. Returns false if there is no
+    /// board with that number.
+    @discardableResult
+    func showKeptBoard(number: Int, willDrawOnIt: Bool) -> Bool {
+        guard let keptBoard = keptBoards.first(where: { $0.number == number }) else { return false }
+        if willDrawOnIt { numberOfBoardBeingDrawnOn = number }
+        guard numberOfBoardShown != number || !isBoardShowing else { return true }
+        prepareBoardInBackground()
+        makeShownBoard(keptBoard)
+        runWhenBoardPageIsReady { [weak self] in
+            self?.boardWebView?.callAsyncJavaScript(
+                "clickyBoard.restoreBoard(snippetCodes)", arguments: ["snippetCodes": keptBoard.snippets], in: nil, in: .page
+            ) { _ in }
+        }
+        bringBoardOnScreen()
+        onBoardContentReplaced?()
+        return true
+    }
+
+    /// A new question: what Claude draws next belongs on the board the user is
+    /// looking at now.
+    func drawOnShownBoardFromNowOn() {
+        numberOfBoardBeingDrawnOn = isBoardShowing ? numberOfBoardShown : nil
+    }
+
+    private func makeShownBoard(_ keptBoard: KeptBoard) {
+        numberOfBoardShown = keptBoard.number
+        currentBoardTitle = keptBoard.title
+        drawSnippetsOnCurrentBoard = keptBoard.snippets
+        titleBarState.boardTitle = keptBoard.title ?? Self.untitledBoardTitle
+        updateNeighborButtons()
+    }
+
+    private func updateNeighborButtons() {
+        let indexOfShownBoard = keptBoards.firstIndex { $0.number == numberOfBoardShown } ?? 0
+        titleBarState.positionOfBoard = indexOfShownBoard + 1
+        titleBarState.numberOfBoards = keptBoards.count
+    }
+
+    private func showNeighborOfShownBoard(stepsForward: Int) {
+        guard let indexOfShownBoard = keptBoards.firstIndex(where: { $0.number == numberOfBoardShown }) else { return }
+        let indexToShow = indexOfShownBoard + stepsForward
+        guard keptBoards.indices.contains(indexToShow) else { return }
+        showKeptBoard(number: keptBoards[indexToShow].number, willDrawOnIt: false)
     }
 
     /// Runs one of Claude's drawing snippets. What it draws is revealed over
@@ -232,8 +305,13 @@ final class ClickyBoardPanelManager: NSObject {
     func runDrawSnippet(_ snippetCode: String, revealDurationSeconds: Double, completion: @escaping (ClickyBoardStepResult) -> Void) {
         if !isBoardShowing {
             showNewBoard(title: nil)
+        } else if let numberOfBoardBeingDrawnOn, numberOfBoardBeingDrawnOn != numberOfBoardShown {
+            showKeptBoard(number: numberOfBoardBeingDrawnOn, willDrawOnIt: true)
         }
         drawSnippetsOnCurrentBoard.append(snippetCode)
+        if let indexOfShownBoard = keptBoards.firstIndex(where: { $0.number == numberOfBoardShown }) {
+            keptBoards[indexOfShownBoard].snippets.append(snippetCode)
+        }
         runWhenBoardPageIsReady { [weak self] in
             guard let boardWebView = self?.boardWebView else { return }
             boardWebView.callAsyncJavaScript(
@@ -285,6 +363,15 @@ final class ClickyBoardPanelManager: NSObject {
     /// A note for Claude's next turn describing what's on the board, or nil when
     /// no board is open.
     func boardStateDescriptionForClaude() -> String? {
+        let otherBoards = keptBoards.filter { !$0.snippets.isEmpty && (!isBoardShowing || $0.number != numberOfBoardShown) }
+        let otherBoardsDescription = otherBoards.isEmpty ? nil
+            : "(earlier boards you can bring back as they were, with <board show=\"number\"/>: "
+                + otherBoards.map { "\($0.number) \"\($0.title ?? "untitled")\"" }.joined(separator: ", ") + ")"
+        let descriptions = [shownBoardDescriptionForClaude(), otherBoardsDescription].compactMap { $0 }
+        return descriptions.isEmpty ? nil : descriptions.joined(separator: "\n")
+    }
+
+    private func shownBoardDescriptionForClaude() -> String? {
         guard isBoardShowing else { return nil }
         let titleDescription = currentBoardTitle.map { "titled \"\($0)\"" } ?? "untitled"
         guard !drawSnippetsOnCurrentBoard.isEmpty else {
@@ -328,6 +415,9 @@ final class ClickyBoardPanelManager: NSObject {
         isBoardShowing = false
         currentBoardTitle = nil
         drawSnippetsOnCurrentBoard = []
+        // The drawing itself is kept, so it can be brought back later.
+        numberOfBoardShown = nil
+        numberOfBoardBeingDrawnOn = nil
         NSAnimationContext.runAnimationGroup({ animationContext in
             animationContext.duration = 0.2
             boardPanel.animator().alphaValue = 0
@@ -382,6 +472,7 @@ extension ClickyBoardPanelManager: WKNavigationDelegate {
         // The page crashed (a runaway snippet, say): reload a blank board.
         isBoardPageReady = false
         drawSnippetsOnCurrentBoard = []
+        numberOfBoardShown = nil
         loadBoardPage()
     }
 }
@@ -415,8 +506,23 @@ private final class ClickyBoardPanel: NSPanel {
 private struct ClickyBoardTitleBarView: View {
     @ObservedObject var titleBarState: ClickyBoardTitleBarState
     let onCloseClicked: () -> Void
+    let onEarlierClicked: () -> Void
+    let onLaterClicked: () -> Void
 
     @State private var isHoveringCloseButton = false
+
+    private func neighborButton(systemName: String, help: String, isEnabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(Color(red: 0.17, green: 0.18, blue: 0.20).opacity(isEnabled ? 0.75 : 0.2))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .help(help)
+    }
 
     var body: some View {
         ZStack {
@@ -433,6 +539,20 @@ private struct ClickyBoardTitleBarView: View {
                     .lineLimit(1)
                     .allowsHitTesting(false)
                 Spacer(minLength: 8)
+                if titleBarState.numberOfBoards > 1 {
+                    neighborButton(
+                        systemName: "chevron.left", help: "Earlier board",
+                        isEnabled: titleBarState.positionOfBoard > 1, action: onEarlierClicked
+                    )
+                    Text("\(titleBarState.positionOfBoard) of \(titleBarState.numberOfBoards)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(red: 0.17, green: 0.18, blue: 0.20))
+                        .allowsHitTesting(false)
+                    neighborButton(
+                        systemName: "chevron.right", help: "Later board",
+                        isEnabled: titleBarState.positionOfBoard < titleBarState.numberOfBoards, action: onLaterClicked
+                    )
+                }
                 Button(action: onCloseClicked) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))

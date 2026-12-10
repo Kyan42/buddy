@@ -41,7 +41,13 @@ struct CompanionPanelView: View {
                 effortPickerRow
                     .padding(.horizontal, 16)
 
+                resumeRow
+                    .padding(.horizontal, 16)
+
                 memoryNotesRow
+                    .padding(.horizontal, 16)
+
+                feedbackLogRow
                     .padding(.horizontal, 16)
             }
 
@@ -653,6 +659,61 @@ struct CompanionPanelView: View {
             )
         }
         .padding(.vertical, 4)
+    }
+
+    /// Whether Buddy goes on with an explanation after the user cuts in.
+    private var resumeRow: some View {
+        HStack {
+            Text("Pick up after I cut in")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            Toggle("", isOn: Binding(
+                get: { companionManager.resumesAfterInterruptions },
+                set: { companionManager.setResumesAfterInterruptions($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+            .tint(DS.Colors.success)
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// The list of what the user has told Buddy about how it works.
+    private var feedbackLogRow: some View {
+        HStack {
+            Text("Your feedback")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            smallButton(title: "Open list") { companionManager.openFeedbackLogFile() }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func smallButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
     }
 
     /// Buddy's long-term memory is a plain text file. This row opens it so the
