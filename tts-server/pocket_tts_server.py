@@ -30,9 +30,18 @@ sentences in order, so that's what it wants anyway.
 
 Run by hand for testing:
     CLICKY_VOICE_SERVER_TOKEN=test .venv/bin/python -I pocket_tts_server.py
+
+Optional ElevenLabs voice: if an API key is in the macOS Keychain, /speak uses
+ElevenLabs and falls back to Pocket TTS whenever ElevenLabs can't answer. The
+text being spoken is then sent to ElevenLabs. Add or replace the key with (it
+asks for the key without showing it):
+    security add-generic-password -U -a "$USER" -s buddy-elevenlabs-api-key -w
+Go back to the local voice only:
+    security delete-generic-password -s buddy-elevenlabs-api-key
 """
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import numpy as np
+import requests
 import mlx.core as mx
 from huggingface_hub import snapshot_download
 from mlx_audio.tts.utils import load_model
@@ -54,6 +64,17 @@ SECRET_TOKEN = os.environ.get("CLICKY_VOICE_SERVER_TOKEN", "")
 # Smaller interval = the first audio arrives sooner. 0.25s of audio per chunk
 # is ~6k samples, small enough to start fast and big enough to stay efficient.
 STREAMING_INTERVAL_SECONDS = 0.25
+
+ELEVENLABS_API_BASE_URL = "https://api.elevenlabs.io"
+ELEVENLABS_VOICE_ID = "CwhRBWXzGAHq8TQ4Fs17"  # Roger
+ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"  # ElevenLabs' low-latency model
+ELEVENLABS_KEYCHAIN_SERVICE = "buddy-elevenlabs-api-key"
+# (connect, read). Clicky gives up on a silent request after 10 seconds, so the
+# backup voice has to start well before that.
+ELEVENLABS_TIMEOUT_SECONDS = (2, 4)
+# After a failure, stay on the backup voice for a while instead of making every
+# sentence wait for another failure.
+ELEVENLABS_RETRY_AFTER_SECONDS = 60.0
 
 startup_began = time.perf_counter()
 
@@ -105,6 +126,77 @@ def float_audio_to_pcm16_bytes(audio_chunk) -> bytes:
     return (samples * 32767.0).astype("<i2").tobytes()
 
 
+def read_elevenlabs_api_key() -> str:
+    """The key from the login Keychain, or "" if there isn't one."""
+    try:
+        lookup = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", ELEVENLABS_KEYCHAIN_SERVICE, "-w"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return lookup.stdout.strip() if lookup.returncode == 0 else ""
+
+
+elevenlabs_session = requests.Session()  # keeps the connection open between sentences
+elevenlabs_paused_until = 0.0
+elevenlabs_last_error = ""
+
+
+def note_elevenlabs_failure(reason: str):
+    global elevenlabs_paused_until, elevenlabs_last_error
+    elevenlabs_paused_until = time.monotonic() + ELEVENLABS_RETRY_AFTER_SECONDS
+    elevenlabs_last_error = reason
+    print(f"elevenlabs unavailable, using the local voice: {reason}", file=sys.stderr, flush=True)
+
+
+def describe_elevenlabs_error(response) -> str:
+    try:
+        detail = response.json().get("detail", {})
+        code = detail.get("code") or detail.get("status") or ""
+    except (ValueError, AttributeError, requests.RequestException):
+        code = ""
+    return f"HTTP {response.status_code} {code}".strip()
+
+
+def start_elevenlabs_speech(text: str):
+    """Returns (response, first PCM chunk, remaining chunks), or None to use the
+    backup voice. Waits for the first audio, so a failure never costs a sentence."""
+    global elevenlabs_last_error
+    if time.monotonic() < elevenlabs_paused_until:
+        return None
+    api_key = read_elevenlabs_api_key()
+    if not api_key:
+        return None
+    response = None
+    try:
+        response = elevenlabs_session.post(
+            f"{ELEVENLABS_API_BASE_URL}/v1/text-to-speech/{ELEVENLABS_VOICE_ID}/stream",
+            params={"output_format": f"pcm_{sample_rate}"},
+            headers={"xi-api-key": api_key},
+            json={"text": text, "model_id": ELEVENLABS_MODEL_ID},
+            stream=True, timeout=ELEVENLABS_TIMEOUT_SECONDS, allow_redirects=False,
+        )
+        if response.status_code != 200:
+            note_elevenlabs_failure(describe_elevenlabs_error(response))
+            response.close()
+            return None
+        audio_chunks = response.iter_content(chunk_size=4096)
+        first_chunk = next(audio_chunks, b"")
+        if not first_chunk:
+            note_elevenlabs_failure("empty audio")
+            response.close()
+            return None
+    except (requests.RequestException, ValueError) as request_error:
+        # Only the type: a malformed key could otherwise show up in the message.
+        note_elevenlabs_failure(type(request_error).__name__)
+        if response is not None:
+            response.close()
+        return None
+    elevenlabs_last_error = ""
+    return response, first_chunk, audio_chunks
+
+
 # Warm-up compiles the MLX kernels so the first real sentence is fast.
 for _ in voice_model.generate(text="Warming up.", stream=True, streaming_interval=STREAMING_INTERVAL_SECONDS):
     pass
@@ -123,7 +215,11 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
         if self.path != "/health" or not self._is_authorized():
             self.send_error(404)
             return
-        body = json.dumps({"ok": True, "transcriberReady": transcriber_model is not None}).encode()
+        body = json.dumps({
+            "ok": True,
+            "transcriberReady": transcriber_model is not None,
+            "elevenLabsLastError": elevenlabs_last_error,
+        }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -147,11 +243,12 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/L16")
-        self.send_header("X-Sample-Rate", str(sample_rate))
-        self.end_headers()
+        elevenlabs_speech = start_elevenlabs_speech(text_to_speak)
+        if elevenlabs_speech is not None:
+            self._stream_elevenlabs_speech(*elevenlabs_speech)
+            return
 
+        self._send_speech_headers("pocket-tts")
         with model_lock:
             try:
                 for generated_chunk in voice_model.generate(
@@ -163,6 +260,28 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
                 # Clicky hung up (the user talked over it). Stop generating.
                 pass
 
+    def _send_speech_headers(self, voice_backend: str):
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/L16")
+        self.send_header("X-Sample-Rate", str(sample_rate))
+        self.send_header("X-Voice-Backend", voice_backend)
+        self.end_headers()
+
+    def _stream_elevenlabs_speech(self, response, first_chunk, remaining_chunks):
+        try:
+            self._send_speech_headers("elevenlabs")
+            self.wfile.write(first_chunk)
+            self.wfile.flush()
+            for audio_chunk in remaining_chunks:
+                self.wfile.write(audio_chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Clicky hung up (the user talked over it).
+        except requests.RequestException as stream_error:
+            # Part of the sentence was already spoken, so don't start it again.
+            note_elevenlabs_failure(type(stream_error).__name__)
+        finally:
+            response.close()
 
     def _handle_transcribe(self):
         if transcriber_model is None:

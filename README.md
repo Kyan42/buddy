@@ -107,8 +107,9 @@ Build from Xcode, not with `xcodebuild` in a terminal. A terminal build makes ma
 
 ## Privacy
 
-- Your question and the screenshots go to Claude through the Claude Code CLI, under your own account. Nothing else leaves your Mac.
+- Your question and the screenshots go to Claude through the Claude Code CLI, under your own account. Nothing else leaves your Mac, unless you turn on the ElevenLabs voice.
 - Audio is transcribed and spoken on device.
+- Optional: if you add an ElevenLabs API key to the macOS Keychain, the text of Buddy's replies is sent to ElevenLabs to be spoken, with the on-device voice as the backup. Your microphone audio and screenshots are not sent there. Setup is at the top of `tts-server/pocket_tts_server.py`.
 - Buddy keeps a diagnostic log, with the screenshots from the last 7 days, in `~/Library/Logs/Clicky/`. It is never uploaded.
 - Memory notes are in `~/.claude/buddy-memory/MEMORY.md`.
 - A Claude Code session is read only when Buddy decides a question needs it, and only its conversation text is sent.
