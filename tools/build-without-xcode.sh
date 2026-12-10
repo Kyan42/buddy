@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Builds Clicky.app (Buddy) with only the Command Line Tools: no Xcode and no
-# Apple ID. The app is signed ad hoc, so it runs on this Mac only.
+# Apple ID. The app is signed for this Mac only.
 #
 #   tools/build-without-xcode.sh            build into build/nox/Clicky.app
 #   tools/build-without-xcode.sh --install  also copy it to ~/Applications
@@ -9,7 +9,10 @@
 # - Sparkle (auto-update) is replaced by a stub module. Buddy never starts
 #   its updater (startSparkleUpdater() is commented out), so nothing is lost.
 # - The asset catalog is not compiled; the app icon is built with iconutil.
-# - Each rebuild changes the signature, so macOS asks for permissions again.
+# - macOS ties the permissions to the signature. If the Keychain has a
+#   self-signed code signing certificate called "Buddy Local Signing", every
+#   build is signed with it and should keep them. Without one the signature is
+#   ad hoc, and macOS asks for the permissions again after each rebuild.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PROJECT_DIR="$PWD"
@@ -78,8 +81,9 @@ cp "$I/512-mac.png" "$ICONSET/icon_512x512.png"
 cp "$I/1024-mac.png" "$ICONSET/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-echo "5/5 Signing (ad hoc, hardened runtime)"
-codesign --force --sign - --options runtime \
+SIGNING_IDENTITY="$(security find-identity -p codesigning | awk '/"Buddy Local Signing"/ {print $2; exit}')"
+echo "5/5 Signing (certificate: ${SIGNING_IDENTITY:-none, ad hoc})"
+codesign --force --sign "${SIGNING_IDENTITY:--}" --options runtime \
     --entitlements "$SRC/leanring-buddy.entitlements" \
     --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --strict "$APP"
