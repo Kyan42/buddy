@@ -178,8 +178,6 @@
           }
           pathStartMs += pathDurationMs;
         }
-      } else if (item.kind === 'typing') {
-        typeOut(item, itemStartMs, itemDurationMs);
       } else {
         rememberAnimation(item.element.animate(
           [
@@ -191,33 +189,6 @@
       }
       itemStartMs += itemDurationMs;
     }
-  }
-
-  // Shows characters one by one with a cursor behind the newest. A short line in
-  // a long sentence is typed at a normal speed and then simply stays there.
-  function typeOut(item, startMs, durationMs) {
-    const slowestMsPerCharacter = 75;
-    const msPerCharacter = Math.min(slowestMsPerCharacter, durationMs / Math.max(1, item.characterElements.length));
-    const cursorShadow = '2px 0 0 0 #3380FF';
-    item.lineElementsToShow.forEach(lineElement => {
-      const firstCharacter = lineElement.querySelector('.board-code-text').firstChild;
-      const characterIndex = firstCharacter ? item.characterElements.indexOf(firstCharacter) : 0;
-      rememberAnimation(lineElement.querySelector('.board-code-number').animate(
-        [{ opacity: 0 }, { opacity: 1 }],
-        { duration: 1, delay: startMs + characterIndex * msPerCharacter, fill: 'both' }
-      ));
-    });
-    item.characterElements.forEach((characterElement, characterIndex) => {
-      rememberAnimation(characterElement.animate(
-        [
-          { opacity: 0, boxShadow: 'none', offset: 0 },
-          { opacity: 1, boxShadow: cursorShadow, offset: 0.01 },
-          { opacity: 1, boxShadow: cursorShadow, offset: 0.99 },
-          { opacity: 1, boxShadow: 'none', offset: 1 },
-        ],
-        { duration: Math.max(1, msPerCharacter), delay: startMs + characterIndex * msPerCharacter, fill: 'both' }
-      ));
-    });
   }
 
   function finishAllRunningAnimations() {
@@ -351,148 +322,6 @@
     wordsElement.textContent = String(words);
     const box = placeWordsElement(wordsElement, anchorPoint, drawOptions.align || 'left', drawOptions.valign || 'top');
     return makeWordsPart('text', wordsElement, box, String(words).length * 14);
-  };
-
-  // ------------------------------------------------------------ code that types itself
-
-  const CODE_KEYWORDS = new Set(('abstract as async await bool boolean break byte case catch char class const continue def default del do double elif else enum except extends final finally float fn for from func function if implements import in instanceof int interface is lambda let long new not null None and or package pass private protected public raise return self short static String struct super switch this throw throws True False true false try type var void while with yield').split(' '));
-  const CODE_TOKEN_PATTERN = /(\/\/.*|#(?!include|define).*|\/\*.*?\*\/)|("(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)|(\b\d[\w.]*\b)|([A-Za-z_$][\w$]*)|(\s+)|([^\sA-Za-z_$\d])/g;
-
-  // Fills one line of the editor with coloured text, one element per character
-  // so it can be typed out. Returns those elements.
-  function fillCodeLine(lineTextElement, lineSource) {
-    lineTextElement.replaceChildren();
-    const characterElements = [];
-    for (const match of lineSource.matchAll(CODE_TOKEN_PATTERN)) {
-      const tokenText = match[0];
-      const isCall = match[4] && /^\s*\(/.test(lineSource.slice(match.index + tokenText.length));
-      const tokenKind = match[1] ? 'comment' : match[2] ? 'string' : match[3] ? 'number'
-        : match[4] ? (CODE_KEYWORDS.has(tokenText) ? 'keyword' : isCall ? 'call' : 'name') : 'name';
-      for (const character of tokenText) {
-        const characterElement = document.createElement('span');
-        characterElement.className = 'code-' + tokenKind;
-        characterElement.textContent = character;
-        lineTextElement.appendChild(characterElement);
-        characterElements.push(characterElement);
-      }
-    }
-    return characterElements;
-  }
-
-  // code(at, source, {title, size}) -> an editor that types its text, like
-  // someone at the keyboard. type(source) goes on below, replace(n, source)
-  // retypes line n, focus(n) or focus(from, to) lights up the lines being talked
-  // about, line(n) can be highlighted or pointed at.
-  boardApi.code = function (at, source = '', drawOptions = {}) {
-    const anchorPoint = requirePoint(at, 'code(at, source): at');
-    const editorElement = document.createElement('div');
-    editorElement.className = 'board-code';
-    if (drawOptions.title) {
-      const titleElement = document.createElement('div');
-      titleElement.className = 'board-code-title';
-      titleElement.textContent = String(drawOptions.title);
-      editorElement.appendChild(titleElement);
-    }
-    let fontSize = drawOptions.size || 24;
-    editorElement.style.fontSize = fontSize + 'px';
-    wordsLayer.appendChild(editorElement);
-    const part = makePart('code', [editorElement], [anchorPoint[0], anchorPoint[1], 0, 0]);
-    const lineElements = [];
-
-    // More lines make the editor taller, so keep it on the board: first by
-    // moving it, and once that isn't enough, with smaller text.
-    function fitEditor() {
-      const smallestReadableFontSize = 13;
-      while (fontSize > smallestReadableFontSize
-        && (editorElement.offsetHeight > BOARD_HEIGHT - 16 || editorElement.offsetWidth > BOARD_WIDTH - 16)) {
-        fontSize -= 1;
-        editorElement.style.fontSize = fontSize + 'px';
-      }
-      const width = editorElement.offsetWidth, height = editorElement.offsetHeight;
-      const left = keepInsideBoard(anchorPoint[0], width, BOARD_WIDTH);
-      const top = keepInsideBoard(anchorPoint[1], height, BOARD_HEIGHT);
-      editorElement.style.left = left + 'px';
-      editorElement.style.top = top + 'px';
-      part.box = [left, top, width, height];
-      part.center = [left + width / 2, top + height / 2];
-    }
-
-    function requireLine(lineNumber, description) {
-      const lineElement = lineElements[lineNumber - 1];
-      if (!lineElement) throw new Error(`${description}: there is no line ${lineNumber}, only 1 to ${lineElements.length}`);
-      return lineElement;
-    }
-
-    function queueTyping(characterElements, lineElementsToShow) {
-      itemsToRevealInCurrentStep.push({
-        kind: 'typing', characterElements, lineElementsToShow, revealWeight: Math.max(40, characterElements.length * 14),
-      });
-    }
-
-    part.type = moreSource => {
-      const typedCharacters = [], newLineElements = [];
-      // Typing always starts on a new line, so the line break Claude often puts
-      // first would leave an empty line and shift every line number after it.
-      const sourceToType = lineElements.length > 0 ? String(moreSource).replace(/^\n/, '') : String(moreSource);
-      for (const lineSource of sourceToType.replace(/\t/g, '    ').replace(/\n$/, '').split('\n')) {
-        const lineElement = document.createElement('div');
-        lineElement.className = 'board-code-line';
-        const numberElement = document.createElement('span');
-        numberElement.className = 'board-code-number';
-        numberElement.textContent = lineElements.length + 1;
-        const textElement = document.createElement('span');
-        textElement.className = 'board-code-text';
-        lineElement.append(numberElement, textElement);
-        editorElement.appendChild(lineElement);
-        lineElements.push(lineElement);
-        newLineElements.push(lineElement);
-        typedCharacters.push(...fillCodeLine(textElement, lineSource));
-      }
-      fitEditor();
-      queueTyping(typedCharacters, newLineElements);
-      return part;
-    };
-
-    part.replace = (lineNumber, lineSource) => {
-      const lineElement = requireLine(lineNumber, 'replace(n, source)');
-      const typedCharacters = fillCodeLine(lineElement.querySelector('.board-code-text'), String(lineSource).replace(/\t/g, '    '));
-      fitEditor();
-      queueTyping(typedCharacters, []);
-      return part;
-    };
-
-    part.focus = (fromLine, toLine = fromLine) => {
-      if (fromLine != null) { requireLine(fromLine, 'focus(n)'); requireLine(toLine, 'focus(from, to)'); }
-      lineElements.forEach((lineElement, lineIndex) => {
-        const isInFocus = fromLine != null && lineIndex + 1 >= fromLine && lineIndex + 1 <= toLine;
-        lineElement.classList.toggle('in-focus', isInFocus);
-        lineElement.classList.toggle('out-of-focus', fromLine != null && !isInFocus);
-      });
-      return part;
-    };
-
-    // A line as something to highlight, connect or point at. Its box reaches to
-    // the editor's right edge, so an arrow to it ends where it can be seen. It is
-    // worked out when it's used, since typing more can move the editor.
-    part.line = lineNumber => {
-      const lineElement = requireLine(lineNumber, 'line(n)');
-      const boxNow = () => {
-        return [
-          editorElement.offsetLeft, editorElement.offsetTop + lineElement.offsetTop,
-          editorElement.offsetWidth, lineElement.offsetHeight,
-        ];
-      };
-      return {
-        id: `${part.id}-line${lineNumber}`, kind: 'codeLine', elements: [],
-        focus: () => part.focus(lineNumber),
-        get box() { return boxNow(); },
-        get center() { const box = boxNow(); return [box[0] + box[2] / 2, box[1] + box[3] / 2]; },
-      };
-    };
-
-    if (String(source) !== '') part.type(source);
-    else fitEditor();
-    return part;
   };
 
   boardApi.math = function (at, latexSource, drawOptions = {}) {
@@ -816,11 +645,6 @@
 
   boardApi.highlight = function (target, drawOptions = {}) {
     const [boxX, boxY, boxWidth, boxHeight] = boxOfTarget(target, 'highlight(target)');
-    if (target.kind === 'codeLine') {
-      // The marker layer is underneath the editor; a line lights up by itself.
-      target.focus();
-      return makePart('highlight', [], [boxX, boxY, boxWidth, boxHeight]);
-    }
     const highlightElement = document.createElement('div');
     highlightElement.className = 'board-highlight';
     const highlightColor = resolveColor(drawOptions.color, '#FFD43B');

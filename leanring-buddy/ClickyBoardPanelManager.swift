@@ -363,15 +363,6 @@ final class ClickyBoardPanelManager: NSObject {
     /// A note for Claude's next turn describing what's on the board, or nil when
     /// no board is open.
     func boardStateDescriptionForClaude() -> String? {
-        let otherBoards = keptBoards.filter { !$0.snippets.isEmpty && (!isBoardShowing || $0.number != numberOfBoardShown) }
-        let otherBoardsDescription = otherBoards.isEmpty ? nil
-            : "(earlier boards you can bring back as they were, with <board show=\"number\"/>: "
-                + otherBoards.map { "\($0.number) \"\($0.title ?? "untitled")\"" }.joined(separator: ", ") + ")"
-        let descriptions = [shownBoardDescriptionForClaude(), otherBoardsDescription].compactMap { $0 }
-        return descriptions.isEmpty ? nil : descriptions.joined(separator: "\n")
-    }
-
-    private func shownBoardDescriptionForClaude() -> String? {
         guard isBoardShowing else { return nil }
         let titleDescription = currentBoardTitle.map { "titled \"\($0)\"" } ?? "untitled"
         guard !drawSnippetsOnCurrentBoard.isEmpty else {

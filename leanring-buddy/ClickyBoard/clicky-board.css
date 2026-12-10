@@ -68,32 +68,3 @@ body.plain-paper { background-image: none; }
   border-radius: 6px;
   mix-blend-mode: multiply;
 }
-
-/* Code that types itself: a small editor lying on the paper. */
-.board-code {
-  position: absolute;
-  min-width: 260px;
-  padding: 0.5em 0 0.55em 0;
-  border: 1.5px solid rgba(43, 45, 51, 0.22);
-  border-radius: 10px;
-  background: #FFFFFF;
-  color: #2B2D33;
-  font-family: "SF Mono", ui-monospace, Menlo, monospace;
-  line-height: 1.5;
-  white-space: pre;
-}
-.board-code-title {
-  padding: 0 0 0.25em 0.9em;
-  font-size: 0.72em;
-  font-weight: 600;
-  color: #495057;
-}
-.board-code-line { position: relative; padding: 0 0.9em 0 2.6em; min-height: 1.5em; transition: background-color 0.25s, opacity 0.25s; }
-.board-code-number { position: absolute; left: 0; width: 1.9em; text-align: right; color: #ADB5BD; }
-.board-code-line.in-focus { background: #FFF3BF; }
-.board-code-line.out-of-focus { opacity: 0.68; }
-.code-keyword { color: #7048E8; font-weight: 600; }
-.code-string { color: #2F9E44; }
-.code-number { color: #D9480F; }
-.code-call { color: #1C6FE8; }
-.code-comment { color: #868E96; font-style: italic; }

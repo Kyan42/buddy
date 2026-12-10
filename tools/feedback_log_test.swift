@@ -14,10 +14,8 @@ func add(_ kind: String, _ note: String, daysAgo: Double, effort: String = "low"
 log.createReadableFile()
 check(readable().contains("Nothing yet."), "opens before the first entry")
 add("depth", "old one", daysAgo: 20); add("depth", "explain the base case", daysAgo: 2); add("depth", "explain n minus one", daysAgo: 1)
-check(log.patternsNoteForClaude(now: now) == nil, "two this week is not a pattern")
+check(!readable().contains("2 times"), "two this week is not a pattern")
 add("depth", "why do we do this", daysAgo: 0); add("wish", "a", daysAgo: 0); add("wish", "b", daysAgo: 0); add("wish", "c", daysAgo: 0); add("nonsense", "odd", daysAgo: 0)
-let note = log.patternsNoteForClaude(now: now) ?? ""
-check(note.contains("3 times") && note.contains("why do we do this") && !note.contains("wish"), "three this week is a pattern, wishes are not complaints")
 check(readable().contains("**Wants more explanation**: 3 times") && readable().contains("Effort: Medium"), "the list suggests a setting")
 check(readable().contains("Other:** odd") && readable().contains("old one") && readable().contains("i said explain the base case"), "everything is in the list, on one line each")
 check(readable().range(of: "why do we do this", options: .backwards)!.lowerBound < readable().range(of: "old one")!.lowerBound, "newest first")

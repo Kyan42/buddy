@@ -28,8 +28,8 @@ This is a personal project, based on [Clicky](https://github.com/farzaa/clicky) 
 - **Answers out loud while it thinks.** The reply is spoken sentence by sentence as it streams, with a local neural voice.
 - **Draws on your screen.** While speaking, Buddy can point at, circle, underline, highlight or draw an arrow to things on screen, timed to the words it is saying.
 - **Teaches on a whiteboard.** When a picture helps, Buddy opens a floating board and draws diagrams, plots and equations in a hand-drawn style as it explains.
-- **Types code as it explains it.** On the board, line by line. Earlier boards are kept, and you can flip back to them.
-- **Picks up where it left off.** Cut in with a question and Buddy answers it, then finishes what it was explaining. You can turn this off.
+- **Keeps earlier boards.** Flip back to them with the arrows on the board.
+- **Can pick up where it left off.** Turn on "Pick up after I cut in", and Buddy answers your question and then finishes what it was explaining.
 - **Projects.** Give Buddy a goal and your files (PDFs, slides, notes, code). While the project is on, it teaches from them, tells you which page something is on, and remembers where you left off. Say "make a project for my biology class", or use the panel.
 - **Keeps a list of your feedback.** What you tell Buddy about how it works is written down, with what keeps coming up on top.
 - **Reads your Claude Code sessions.** If your question is about work you did in Claude Code, Buddy can read that session for context.

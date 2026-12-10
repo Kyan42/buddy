@@ -84,17 +84,6 @@ nonisolated final class ClickyFeedbackLog: @unchecked Sendable {
         queue.sync { writeReadableFile(now: Date()) }
     }
 
-    /// What has come up again and again this week, for Claude to take to heart
-    /// without being told once more. Nil when nothing has.
-    func patternsNoteForClaude(now: Date = Date()) -> String? {
-        let patterns = queue.sync { recentPatterns(in: loadEntries(), now: now) }
-            .filter { $0.kind != "praise" && $0.kind != "wish" }
-        guard !patterns.isEmpty else { return nil }
-        let patternLines = patterns.map { "- \($0.title.lowercased()) (\($0.entries.count) times; latest: \($0.entries[0].note))" }
-        return "(feedback they keep having to repeat to you this week, so take it into account without being asked:\n"
-            + patternLines.joined(separator: "\n") + ")"
-    }
-
     // MARK: - Private (on the queue)
 
     private struct Pattern {
