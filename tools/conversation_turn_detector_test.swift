@@ -31,6 +31,12 @@ check(heard("waits until it knows the area of one hold on can you go back") == "
 check(heard("") == nil && heard("...") == nil, "nothing heard")
 check(Words.userSpeech(inTextHeardWhileBuddyTalked: "go back please", buddyIsSaying: "") == "go back please", "no known Buddy text")
 check(Words.isCommandToGoQuiet("Stop talking.") && Words.isCommandToGoQuiet("Never mind!") && Words.isCommandToGoQuiet("Wait, wait."), "quiet commands")
+for command in ["Okay, good. Stop talking please, thank you.", "Stop talking to it.", "stop", "Buddy, can you stop talking for a second?", "Stop, stop, stop!", "That's enough, thanks."] {
+    check(Words.isCommandToGoQuiet(command), "goes quiet: " + command)
+}
+for question in ["Don't stop.", "Why did you stop talking?", "Okay, thank you.", "Wait, what does that line do?", "Stop talking about recursion and show me the loop.", "What is a stop codon?", "Can you pause the video?", ""] {
+    check(!Words.isCommandToGoQuiet(question), "still answered: " + question)
+}
 check(!Words.isCommandToGoQuiet("stop at the second line"), "a sentence with stop in it is a question")
 check(Words.soundsUnfinished("Can you explain the.") && Words.soundsUnfinished("I want to know if,") && Words.soundsUnfinished("so um"), "unfinished sentences")
 check(!Words.soundsUnfinished("Can you explain this?") && !Words.soundsUnfinished("Explain recursion."), "finished sentences")

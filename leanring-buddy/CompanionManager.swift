@@ -937,6 +937,10 @@ final class CompanionManager: ObservableObject {
                         // Pressing the keys again replaces the question, so one
                         // that got no answer is not carried over.
                         self?.transcriptLeftUnanswered = nil
+                        if ClickyConversationWords.isCommandToGoQuiet(finalTranscript) {
+                            self?.goQuietWithoutReplying()
+                            return
+                        }
                         self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
                     }
                 )
@@ -1119,10 +1123,7 @@ final class CompanionManager: ObservableObject {
         }
         listener.onUserAskedForQuiet = { [weak self] in
             guard let self, self.isConversationModeOn else { return }
-            self.stopCurrentReplyForNewUserSpeech()
-            self.transcriptLeftUnanswered = nil
-            self.voiceState = .idle
-            self.localTelemetry.recordEvent("conversation_quiet_requested", fields: [:])
+            self.goQuietWithoutReplying()
         }
         listener.onUserFinishedTurn = { [weak self] transcript in
             self?.handleConversationTurn(transcript: transcript)
@@ -1139,6 +1140,18 @@ final class CompanionManager: ObservableObject {
             self.streamingSentenceSpeaker.speakStandaloneMessage("i lost your microphone, so i turned hands-free off.")
         }
         return listener
+    }
+
+    /// "Stop talking": the answer to that is silence, not "sure thing".
+    private func goQuietWithoutReplying() {
+        stopCurrentReplyForNewUserSpeech()
+        transcriptLeftUnanswered = nil
+        if interruptionNoteForNextQuestion != nil {
+            interruptionNoteForNextQuestion! += " (they told you to stop talking, so don't go back to that unless they ask.)"
+        }
+        voiceState = .idle
+        localTelemetry.recordEvent("quiet_requested", fields: ["handsFree": isConversationModeOn])
+        scheduleTransientHideIfNeeded()
     }
 
     private func tellConversationListenerWhatBuddyIsDoing() {
@@ -1186,6 +1199,7 @@ final class CompanionManager: ObservableObject {
     - write for the ear: casual, lowercase, short sentences, no markdown, lists, emojis, or symbols that sound odd read aloud. describe code and long text instead of reading it out.
     - be specific about what's on their screen when it matters. if the screen isn't relevant to the question, just answer it.
     - skip filler and dead-end questions ("want me to explain more?"). if there's a natural next step worth knowing, mention it briefly.
+    - when all they want is for you to stop talking, however they put it, reply with only <stay_quiet/> and nothing else. no "sure", no "okay": any word is more talking.
     - if you receive multiple screen images, the one labeled "primary focus" is where their cursor is.
 
     the pen:

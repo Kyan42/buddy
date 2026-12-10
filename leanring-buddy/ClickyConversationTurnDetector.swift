@@ -225,11 +225,19 @@ nonisolated enum ClickyConversationWords {
         "stop", "wait", "no", "buddy", "pause", "why", "what", "how", "who", "when", "where",
         "repeat", "continue", "next", "again", "explain",
     ]
-    /// The whole turn is one of these: go quiet and do not ask Claude anything.
-    private static let commandsToGoQuiet: Set<String> = [
-        "stop", "wait", "stop talking", "be quiet", "quiet", "hold on", "pause", "shut up",
-        "never mind", "nevermind", "stop it", "okay stop", "ok stop", "buddy stop", "stop buddy",
-        "hang on", "wait wait", "wait stop", "wait hold on",
+    /// The whole turn is made of these and filler: go quiet, with no reply at all.
+    private static let commandsToGoQuiet: [[String]] = [
+        "stop", "wait", "pause", "quiet", "silence", "enough", "hush", "shush", "shh", "nevermind",
+        "stop talking", "stop speaking", "stop explaining", "stop it", "stop that", "be quiet",
+        "be silent", "shut up", "never mind", "hold on", "hang on", "thats enough",
+        "no more talking", "i said stop",
+    ].map { $0.components(separatedBy: " ") }
+    /// What people wrap around them: "okay, good. stop talking please, thank you."
+    private static let fillerAroundQuietCommands: Set<String> = [
+        "ok", "okay", "good", "great", "cool", "perfect", "alright", "right", "yeah", "yep", "yes",
+        "no", "oh", "um", "uh", "so", "hey", "buddy", "please", "thank", "thanks", "you", "can",
+        "could", "would", "will", "just", "now", "got", "gotcha", "i", "it", "me", "to",
+        "for", "a", "1", "sec", "second", "minute", "moment", "bit",
     ]
     /// A sentence that ends in one of these is not over.
     private static let wordsThatLeaveASentenceOpen: Set<String> = [
@@ -254,7 +262,24 @@ nonisolated enum ClickyConversationWords {
     }
 
     static func isCommandToGoQuiet(_ text: String) -> Bool {
-        return commandsToGoQuiet.contains(normalizedWords(in: text).joined(separator: " "))
+        let words = normalizedWords(in: text)
+        guard words.count <= 14 else { return false }
+        var foundCommand = false
+        var wordIndex = 0
+        while wordIndex < words.count {
+            let wordsLeft = words[wordIndex...]
+            // The longest one, so "stop talking" isn't read as "stop" and a stray word.
+            let longestCommand = commandsToGoQuiet.filter { wordsLeft.starts(with: $0) }.max { $0.count < $1.count }
+            if let longestCommand {
+                foundCommand = true
+                wordIndex += longestCommand.count
+            } else if fillerAroundQuietCommands.contains(words[wordIndex]) {
+                wordIndex += 1
+            } else {
+                return false
+            }
+        }
+        return foundCommand
     }
 
     /// The speaker has stopped for a moment; does it sound like there is more to come?
