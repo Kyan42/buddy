@@ -300,7 +300,8 @@ struct BlueCursorView: View {
                 audioPowerLevel: companionManager.currentAudioPowerLevel,
                 isSpeaking: companionManager.isClickySpeakingAloud,
                 pointerRotationDegrees: triangleRotationDegrees,
-                flightScale: buddyFlightScale
+                flightScale: buddyFlightScale,
+                isMicrophoneOpen: companionManager.isConversationModeOn
             )
                 .scaleEffect(buddyFlightScale)
                 .opacity(buddyIsVisibleOnThisScreen && !isBuddyHiddenAlongWithMousePointer ? cursorOpacity : 0)

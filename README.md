@@ -23,6 +23,7 @@ This is a personal project, based on [Clicky](https://github.com/farzaa/clicky) 
 ## What it does
 
 - **Push to talk.** Hold Control + Option anywhere on your Mac and speak. Release to send. Press it again to interrupt Buddy mid-answer.
+- **Or just talk.** Tap Control + Option twice to keep the microphone open and talk back and forth. Talk over Buddy to cut in.
 - **Sees your screen.** Each question is sent with a screenshot of every connected display.
 - **Answers out loud while it thinks.** The reply is spoken sentence by sentence as it streams, with a local neural voice.
 - **Draws on your screen.** While speaking, Buddy can point at, circle, underline, highlight or draw an arrow to things on screen, timed to the words it is saying.
@@ -108,7 +109,7 @@ Build from Xcode, not with `xcodebuild` in a terminal. A terminal build makes ma
 ## Privacy
 
 - Your question and the screenshots go to Claude through the Claude Code CLI, under your own account. Nothing else leaves your Mac, unless you turn on the ElevenLabs voice.
-- Audio is transcribed and spoken on device.
+- Audio is transcribed and spoken on device. With hands-free on, the microphone stays open until you turn it off, and Buddy takes a screenshot each time you finish talking.
 - Optional: if you add an ElevenLabs API key to the macOS Keychain, the text of Buddy's replies is sent to ElevenLabs to be spoken, with the on-device voice as the backup. Your microphone audio and screenshots are not sent there. Setup is at the top of `tts-server/pocket_tts_server.py`.
 - Buddy keeps a diagnostic log, with the screenshots from the last 7 days, in `~/Library/Logs/Clicky/`. It is never uploaded.
 - Memory notes are in `~/.claude/buddy-memory/MEMORY.md`.

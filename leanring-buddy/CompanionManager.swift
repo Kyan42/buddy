@@ -221,6 +221,34 @@ final class CompanionManager: ObservableObject {
     private var latencyMilestonesByInteractionID: [String: [String: Int]] = [:]
     private var summarizedInteractionIDs: Set<String> = []
 
+    // MARK: - Hands-Free Conversation
+
+    /// True while the microphone stays open and the user can just talk. Off at
+    /// every launch: an open microphone should always be something they turned on.
+    @Published private(set) var isConversationModeOn = false
+    private lazy var conversationListener = makeConversationListener()
+    /// Keeps the listener up to date on what Buddy is saying.
+    private var conversationActivityTimer: Timer?
+    /// What was asked in the question Claude is working on now; nil once Claude
+    /// has finished writing the answer.
+    private var transcriptClaudeIsAnswering: String?
+    /// Something the user said that got no answer because they went on talking.
+    /// It is put in front of what they say next, as one question.
+    private var transcriptLeftUnanswered: String?
+    /// Tells Claude with the next question that it was cut off, and where.
+    private var interruptionNoteForNextQuestion: String?
+    /// Claude answered with <stay_quiet/>.
+    private var didClaudeStayQuietInCurrentReply = false
+    /// For the double tap on the push-to-talk keys.
+    private var shortcutPressedDate = Date.distantPast
+    private var lastQuickTapReleasedDate = Date.distantPast
+    private var isSecondTapOfDoubleTap = false
+    private static let maximumSecondsForQuickTap: TimeInterval = 0.35
+    private static let maximumSecondsBetweenTaps: TimeInterval = 0.4
+
+    /// How many past exchanges are carried into a fresh CLI process as text.
+    private static let maximumExchangesInConversationHistory = 30
+
     /// The currently running AI response task, if any. Cancelled when the user
     /// speaks again so a new response can begin immediately.
     private var currentResponseTask: Task<Void, Never>?
@@ -446,6 +474,7 @@ final class CompanionManager: ObservableObject {
     }
 
     func stop() {
+        setConversationModeOn(false)
         globalPushToTalkShortcutMonitor.stop()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
@@ -637,17 +666,17 @@ final class CompanionManager: ObservableObject {
     private func handleShortcutTransition(_ transition: BuddyPushToTalkShortcut.ShortcutTransition) {
         switch transition {
         case .pressed:
-            guard !buddyDictationManager.isDictationInProgress else { return }
-            // Cancel any pending transient hide so the overlay stays visible
-            transientHideTask?.cancel()
-            transientHideTask = nil
-
-            // If the cursor is hidden, bring it back transiently for this interaction
-            if !isClickyCursorEnabled && !isOverlayVisible {
-                overlayWindowManager.hasShownOverlayBefore = true
-                overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-                isOverlayVisible = true
+            isSecondTapOfDoubleTap = Date().timeIntervalSince(lastQuickTapReleasedDate) < Self.maximumSecondsBetweenTaps
+            shortcutPressedDate = Date()
+            if isConversationModeOn {
+                // The microphone is open already, so the keys are a way to make
+                // Buddy stop talking.
+                stopCurrentReplyForNewUserSpeech()
+                if voiceState != .listening { voiceState = .idle }
+                return
             }
+            guard !buddyDictationManager.isDictationInProgress else { return }
+            showOverlayForThisInteractionIfHidden()
 
             // Dismiss the menu bar panel so it doesn't cover the screen
             NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
@@ -658,32 +687,7 @@ final class CompanionManager: ObservableObject {
             // refresh the session list for this question.
             startRefreshingClaudeCodeSessions()
 
-            // Barge-in: stop the previous reply's speech and streaming at once.
-            // Changing the turn identifier makes any late events from it no-ops.
-            currentResponseTask?.cancel()
-            currentVoiceTurnIdentifier = UUID()
-            streamingSentenceSpeaker.stopSpeakingImmediately()
-            isClickySpeakingAloud = false
-            claudeVoiceSession?.interruptActiveTurn()
-            // Talking during the onboarding demo ends it without the
-            // "press control + option" prompt, which is no longer needed.
-            isOnboardingDemoInProgress = false
-            clearDetectedElementLocation()
-            clearPenMarksAndCursorFlight()
-            // Whatever the board was in the middle of drawing appears in full.
-            boardPanelManager.finishDrawingImmediately()
-
-            // Dismiss the onboarding prompt if it's showing
-            if showOnboardingPrompt {
-                withAnimation(.easeOut(duration: 0.3)) {
-                    onboardingPromptOpacity = 0.0
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    self.showOnboardingPrompt = false
-                    self.onboardingPromptText = ""
-                }
-            }
-    
+            stopCurrentReplyForNewUserSpeech()
 
             ClickyAnalytics.trackPushToTalkStarted()
 
@@ -704,6 +708,9 @@ final class CompanionManager: ObservableObject {
                             fields: Self.transcriptFinalLogFields(finalTranscript: finalTranscript)
                         )
                         ClickyAnalytics.trackUserMessageSent(transcript: finalTranscript)
+                        // Pressing the keys again replaces the question, so one
+                        // that got no answer is not carried over.
+                        self?.transcriptLeftUnanswered = nil
                         self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
                     }
                 )
@@ -717,11 +724,214 @@ final class CompanionManager: ObservableObject {
             recordInteractionEvent("hotkey_released", interactionID: currentInteractionID, milestoneName: "hotkeyReleased")
             pendingKeyboardShortcutStartTask?.cancel()
             pendingKeyboardShortcutStartTask = nil
+            if finishShortcutTapAndCheckForDoubleTap() {
+                // The tap's own recording has no words in it.
+                buddyDictationManager.cancelCurrentDictation(preserveDraftText: false)
+                setConversationModeOn(!isConversationModeOn)
+                return
+            }
             buddyDictationManager.stopPushToTalkFromKeyboardShortcut()
         case .none:
             break
         }
     }
+
+    /// True when the keys were just tapped twice in quick succession.
+    private func finishShortcutTapAndCheckForDoubleTap() -> Bool {
+        let wasQuickTap = Date().timeIntervalSince(shortcutPressedDate) < Self.maximumSecondsForQuickTap
+        let isDoubleTap = wasQuickTap && isSecondTapOfDoubleTap
+        // A third tap must not count as the second tap of another double tap.
+        lastQuickTapReleasedDate = wasQuickTap && !isDoubleTap ? Date() : .distantPast
+        isSecondTapOfDoubleTap = false
+        return isDoubleTap
+    }
+
+    /// Keeps the overlay visible, and brings the cursor back for this
+    /// interaction if the user has it hidden.
+    private func showOverlayForThisInteractionIfHidden() {
+        transientHideTask?.cancel()
+        transientHideTask = nil
+        if !isClickyCursorEnabled && !isOverlayVisible {
+            overlayWindowManager.hasShownOverlayBefore = true
+            overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
+            isOverlayVisible = true
+        }
+    }
+
+    /// Barge-in: the user is talking, so stop the previous reply's speech and
+    /// streaming at once. Changing the turn identifier makes any late events
+    /// from it no-ops.
+    private func stopCurrentReplyForNewUserSpeech() {
+        rememberWhereReplyWasInterrupted()
+        currentResponseTask?.cancel()
+        currentVoiceTurnIdentifier = UUID()
+        streamingSentenceSpeaker.stopSpeakingImmediately()
+        isClickySpeakingAloud = false
+        claudeVoiceSession?.interruptActiveTurn()
+        // Talking during the onboarding demo ends it without the
+        // "press control + option" prompt, which is no longer needed.
+        isOnboardingDemoInProgress = false
+        clearDetectedElementLocation()
+        clearPenMarksAndCursorFlight()
+        // Whatever the board was in the middle of drawing appears in full.
+        boardPanelManager.finishDrawingImmediately()
+
+        // Dismiss the onboarding prompt if it's showing
+        if showOnboardingPrompt {
+            withAnimation(.easeOut(duration: 0.3)) {
+                onboardingPromptOpacity = 0.0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.showOnboardingPrompt = false
+                self.onboardingPromptText = ""
+            }
+        }
+    }
+
+    /// The user is about to cut a reply off. Claude knows everything it wrote but
+    /// not how much of it was heard, and an unfinished reply isn't in the text
+    /// history at all, so write both down before the reply is thrown away.
+    private func rememberWhereReplyWasInterrupted() {
+        let isVoiceStillTalking = streamingSentenceSpeaker.isSpeaking
+        guard transcriptClaudeIsAnswering != nil || isVoiceStillTalking else { return }
+        let sentencesHeard = streamingSentenceSpeaker.sentencesHeardSoFar
+
+        if let unansweredTranscript = transcriptClaudeIsAnswering {
+            transcriptClaudeIsAnswering = nil
+            if sentencesHeard.isEmpty {
+                // Nothing was answered yet. Keep the question for what comes next.
+                transcriptLeftUnanswered = unansweredTranscript
+                return
+            }
+            appendToConversationHistory(
+                userTranscript: unansweredTranscript,
+                assistantResponse: sentencesHeard.joined(separator: " ") + " (they interrupted you here)"
+            )
+        }
+        if let lastSentenceHeard = sentencesHeard.last {
+            interruptionNoteForNextQuestion = "(they cut in while you were saying: \"\(lastSentenceHeard)\" they did not hear anything you wrote after that. answer what they say now, and only go back to the rest if they want it.)"
+        }
+    }
+
+    private func appendToConversationHistory(userTranscript: String, assistantResponse: String) {
+        conversationHistory.append((userTranscript: userTranscript, assistantResponse: assistantResponse))
+        if conversationHistory.count > Self.maximumExchangesInConversationHistory {
+            conversationHistory.removeFirst(conversationHistory.count - Self.maximumExchangesInConversationHistory)
+        }
+    }
+
+    // MARK: - Hands-Free Conversation
+
+    /// Turns the open microphone on or off (the panel's switch, or a double tap
+    /// on the push-to-talk keys).
+    func setConversationModeOn(_ shouldBeOn: Bool) {
+        guard shouldBeOn != isConversationModeOn else { return }
+        guard shouldBeOn else {
+            isConversationModeOn = false
+            conversationActivityTimer?.invalidate()
+            conversationActivityTimer = nil
+            conversationListener.stop()
+            currentAudioPowerLevel = 0
+            if voiceState == .listening { voiceState = .idle }
+            localTelemetry.recordEvent("conversation_mode_changed", fields: ["isOn": false])
+            NSSound(named: "Bottle")?.play()
+            scheduleTransientHideIfNeeded()
+            return
+        }
+
+        guard hasMicrophonePermission, hasScreenContentPermission else { return }
+        buddyDictationManager.cancelCurrentDictation(preserveDraftText: false)
+        do {
+            try conversationListener.start()
+        } catch {
+            localTelemetry.recordEvent("conversation_mode_failed", fields: ["reason": "\(error)"])
+            streamingSentenceSpeaker.speakStandaloneMessage("i couldn't open your microphone.")
+            return
+        }
+        isConversationModeOn = true
+        showOverlayForThisInteractionIfHidden()
+        localTelemetry.recordEvent("conversation_mode_changed", fields: ["isOn": true])
+        NSSound(named: "Tink")?.play()
+        conversationActivityTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tellConversationListenerWhatBuddyIsDoing()
+            }
+        }
+    }
+
+    private func makeConversationListener() -> ClickyConversationListener {
+        let listener = ClickyConversationListener(localVoiceServer: localVoiceServer)
+        listener.onUserStartedTalking = { [weak self] in
+            // While Buddy is busy, wait until it is clear that it's the user.
+            guard let self, self.isConversationModeOn, self.voiceState == .idle, !self.isClickySpeakingAloud else { return }
+            self.showOverlayForThisInteractionIfHidden()
+            self.voiceState = .listening
+        }
+        listener.onNothingWasSaid = { [weak self] in
+            guard let self, self.voiceState == .listening else { return }
+            self.voiceState = .idle
+        }
+        listener.onUserIsInterrupting = { [weak self] in
+            guard let self, self.isConversationModeOn else { return }
+            self.stopCurrentReplyForNewUserSpeech()
+            self.voiceState = .listening
+        }
+        listener.onUserAskedForQuiet = { [weak self] in
+            guard let self, self.isConversationModeOn else { return }
+            self.stopCurrentReplyForNewUserSpeech()
+            self.transcriptLeftUnanswered = nil
+            self.voiceState = .idle
+            self.localTelemetry.recordEvent("conversation_quiet_requested", fields: [:])
+        }
+        listener.onUserFinishedTurn = { [weak self] transcript in
+            self?.handleConversationTurn(transcript: transcript)
+        }
+        listener.onLoudnessChanged = { [weak self] loudness in
+            guard let self, self.isConversationModeOn else { return }
+            let level = self.voiceState == .listening ? min(max(CGFloat(loudness) * 10.2, 0), 1) : 0
+            self.currentAudioPowerLevel = max(level, self.currentAudioPowerLevel * 0.72)
+        }
+        listener.onListeningFailed = { [weak self] reason in
+            guard let self else { return }
+            self.setConversationModeOn(false)
+            self.localTelemetry.recordEvent("conversation_mode_failed", fields: ["reason": reason])
+            self.streamingSentenceSpeaker.speakStandaloneMessage("i lost your microphone, so i turned hands-free off.")
+        }
+        return listener
+    }
+
+    private func tellConversationListenerWhatBuddyIsDoing() {
+        let isTalking = streamingSentenceSpeaker.isSpeaking && isClickySpeakingAloud
+        conversationListener.updateBuddyActivity(ClickyConversationBuddyActivity(
+            isTalking: isTalking,
+            isBusy: isTalking || transcriptClaudeIsAnswering != nil,
+            textBeingSpoken: isTalking ? streamingSentenceSpeaker.textBeingSpokenAroundNow : ""
+        ))
+    }
+
+    /// The user finished saying something in hands-free conversation.
+    private func handleConversationTurn(transcript: String) {
+        guard isConversationModeOn else { return }
+        beginNewInteractionInLocalLog(startedBy: "conversation_turn")
+        startRefreshingClaudeCodeSessions()
+        // They went on before Buddy had said anything: it's all one question.
+        let wholeQuestion = [transcriptLeftUnanswered, transcript].compactMap { $0 }.joined(separator: " ")
+        transcriptLeftUnanswered = nil
+        lastTranscript = wholeQuestion
+        recordInteractionEvent(
+            "transcript_final",
+            interactionID: currentInteractionID,
+            milestoneName: "transcriptFinal",
+            fields: ["transcript": wholeQuestion, "transcriber": "parakeet (hands-free)"]
+        )
+        sendTranscriptToClaudeWithScreenshot(transcript: wholeQuestion)
+    }
+
+    /// Goes with every hands-free question, because the instructions a CLI
+    /// process starts with describe push-to-talk.
+    private static let conversationModeNoteForClaude = """
+    (hands-free conversation: their microphone is open, so this is live back-and-forth talk. keep it natural and short so they can jump in, and don't end every reply with a question. the microphone also picks up things not meant for you. if this clearly wasn't said to you (talking to someone else, a video playing, a stray fragment that makes no sense here), reply with only <stay_quiet/> and nothing else. when in doubt, answer.)
+    """
 
     // MARK: - Companion Prompt
 
@@ -812,6 +1022,8 @@ final class CompanionManager: ObservableObject {
         streamingSentenceSpeaker.stopSpeakingImmediately()
         isClickySpeakingAloud = false
         claudeVoiceSession?.interruptActiveTurn()
+        transcriptClaudeIsAnswering = transcript
+        didClaudeStayQuietInCurrentReply = false
 
         let voiceTurnIdentifier = UUID()
         currentVoiceTurnIdentifier = voiceTurnIdentifier
@@ -934,6 +1146,13 @@ final class CompanionManager: ObservableObject {
 
             // Tell Claude what's already on its board, so it can build on it.
             var userTextForClaude = transcript
+            if let interruptionNoteForNextQuestion {
+                userTextForClaude += "\n\n" + interruptionNoteForNextQuestion
+                self.interruptionNoteForNextQuestion = nil
+            }
+            if isConversationModeOn {
+                userTextForClaude += "\n\n" + Self.conversationModeNoteForClaude
+            }
             if let boardStateDescription = boardPanelManager.boardStateDescriptionForClaude() {
                 userTextForClaude += "\n\n" + boardStateDescription
             }
@@ -1013,6 +1232,7 @@ final class CompanionManager: ObservableObject {
     /// that read a session spans two CLI turns and ends here only after the second.
     private func finishReplyAfterItsLastCLITurn(fullReplyTextWithMarks: String, userTranscript: String, interactionID: String?) {
         isWaitingForAnswerAfterSessionRead = false
+        transcriptClaudeIsAnswering = nil
         // A reply that was nothing but a memory tag would save without a sound.
         if numberOfMemoryWritesInCurrentReply > 0
             && currentReplySpeakableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1042,10 +1262,9 @@ final class CompanionManager: ObservableObject {
             finishPenPresentationAfterSpeechEnds()
         }
 
-        conversationHistory.append((userTranscript: userTranscript, assistantResponse: spokenReplyText))
-        // Keep only the last 10 exchanges to avoid unbounded context growth
-        if conversationHistory.count > 10 {
-            conversationHistory.removeFirst(conversationHistory.count - 10)
+        // Something the microphone overheard is not part of the conversation.
+        if !didClaudeStayQuietInCurrentReply || !spokenReplyText.isEmpty {
+            appendToConversationHistory(userTranscript: userTranscript, assistantResponse: spokenReplyText)
         }
         print("🧠 Conversation history: \(conversationHistory.count) exchanges")
 
@@ -1440,6 +1659,9 @@ final class CompanionManager: ObservableObject {
                 )
             case .memoryWriteRequest(let memoryWriteRequest, let rawTagText):
                 handleMemoryWriteRequest(memoryWriteRequest, rawTagText: rawTagText, interactionID: interactionID)
+            case .stayQuietRequest:
+                didClaudeStayQuietInCurrentReply = true
+                recordInteractionEvent("stayed_quiet", interactionID: interactionID)
             }
         }
     }
@@ -1730,7 +1952,7 @@ final class CompanionManager: ObservableObject {
     /// Starts a new interaction in the local log when push-to-talk is pressed.
     /// If the previous interaction never finished, it is summarized first so the
     /// log shows how it ended (talked over, or no transcript ever arrived).
-    private func beginNewInteractionInLocalLog() {
+    private func beginNewInteractionInLocalLog(startedBy startEventName: String = "hotkey_pressed") {
         if let previousInteractionID = currentInteractionID {
             let previousMilestones = latencyMilestonesByInteractionID[previousInteractionID] ?? [:]
             let previousOutcome = previousMilestones["transcriptFinal"] == nil
@@ -1745,7 +1967,7 @@ final class CompanionManager: ObservableObject {
         didDrawOnBoardDuringCurrentInteraction = false
         hotkeyPressedDateByInteractionID[newInteractionID] = Date()
         recordInteractionEvent(
-            "hotkey_pressed",
+            startEventName,
             interactionID: newInteractionID,
             milestoneName: "hotkeyPressed",
             fields: [
@@ -1990,7 +2212,7 @@ final class CompanionManager: ObservableObject {
     /// fades out the overlay after a 1-second pause. Cancelled automatically
     /// if the user starts another push-to-talk interaction.
     private func scheduleTransientHideIfNeeded() {
-        guard !isClickyCursorEnabled && isOverlayVisible else { return }
+        guard !isClickyCursorEnabled && isOverlayVisible && !isConversationModeOn else { return }
 
         transientHideTask?.cancel()
         transientHideTask = Task {
@@ -2023,6 +2245,7 @@ final class CompanionManager: ObservableObject {
         recordInteractionEvent("turn_failed", interactionID: currentInteractionID, milestoneName: "failed", fields: ["spokenReason": spokenErrorReason])
         recordInteractionSummary(interactionID: currentInteractionID, outcome: "failed: \(spokenErrorReason)")
         print("⚠️ Voice turn failed: \(spokenErrorReason)")
+        transcriptClaudeIsAnswering = nil
         streamingSentenceSpeaker.speakStandaloneMessage(spokenErrorReason)
         isReplyBeingSpokenWithPen = false
         sessionReadWaitingForTurnToEnd = nil

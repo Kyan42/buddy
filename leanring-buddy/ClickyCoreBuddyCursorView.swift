@@ -46,6 +46,8 @@ struct ClickyCoreBuddyCursorView: View {
     let pointerRotationDegrees: Double
     /// Grows during flights (1.0 at rest), used to brighten the glow mid-swoop.
     let flightScale: CGFloat
+    /// Hands-free conversation is on: a green dot shows the microphone is open.
+    let isMicrophoneOpen: Bool
 
     private let orbDiameter: CGFloat = 18
     private let hudRingDiameter: CGFloat = 24
@@ -90,6 +92,14 @@ struct ClickyCoreBuddyCursorView: View {
                 pointerArrow(secondsNow: secondsNow)
                     .opacity(isPointing ? 1 : 0)
                     .scaleEffect(isPointing ? 1 : 0.4)
+
+                if isMicrophoneOpen {
+                    Circle()
+                        .fill(DS.Colors.success)
+                        .overlay(Circle().stroke(DS.Colors.overlayCoreBuddyBody, lineWidth: 1))
+                        .frame(width: 7, height: 7)
+                        .offset(x: orbDiameter / 2 - 1, y: orbDiameter / 2 - 1)
+                }
             }
             .frame(width: hudRingDiameter + 6, height: hudRingDiameter + 6)
             // A cyan glow plus a soft dark shadow keep the orb visible on both

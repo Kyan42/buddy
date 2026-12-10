@@ -29,6 +29,9 @@ struct CompanionPanelView: View {
                 Spacer()
                     .frame(height: 12)
 
+                conversationModeRow
+                    .padding(.horizontal, 16)
+
                 modelPickerRow
                     .padding(.horizontal, 16)
 
@@ -128,7 +131,10 @@ struct CompanionPanelView: View {
     @ViewBuilder
     private var permissionsCopySection: some View {
         if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
-            Text("Hold Control+Option to talk.")
+            Text(companionManager.isConversationModeOn
+                 ? "Just talk. Say \"stop\" or talk over Buddy to cut in. Tap Control+Option twice to turn the mic off."
+                 : "Hold Control+Option to talk, or tap it twice to go hands-free.")
+                .fixedSize(horizontal: false, vertical: true)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(DS.Colors.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,7 +167,7 @@ struct CompanionPanelView: View {
                     .foregroundColor(DS.Colors.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("Buddy looks at your screen only when you use the shortcut to ask something, plus once during the intro to show how it points. Nothing is captured in the background.")
+                Text("Buddy looks at your screen only when you ask something, plus once during the intro to show how it points. With hands-free on, that is each time you finish talking.")
                     .font(.system(size: 11))
                     .foregroundColor(DS.Colors.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -301,7 +307,7 @@ struct CompanionPanelView: View {
                         .foregroundColor(DS.Colors.textSecondary)
 
                     Text(isGranted
-                         ? "Only takes a screenshot when you use the hotkey"
+                         ? "Only takes a screenshot when you ask something"
                          : "Quit and reopen after granting")
                         .font(.system(size: 10))
                         .foregroundColor(DS.Colors.textTertiary)
@@ -571,6 +577,27 @@ struct CompanionPanelView: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
             )
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// Keeps the microphone open, for talking back and forth without the keys.
+    private var conversationModeRow: some View {
+        HStack {
+            Text("Hands-free")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            Toggle("", isOn: Binding(
+                get: { companionManager.isConversationModeOn },
+                set: { companionManager.setConversationModeOn($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+            .tint(DS.Colors.success)
         }
         .padding(.vertical, 4)
     }

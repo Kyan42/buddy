@@ -35,6 +35,11 @@
 //    <remember replaces="m-0012">Moved to the trigger project</remember>
 //    <forget id="m-0012"/>
 //
+//  In hands-free conversation the microphone hears everything, so Claude can
+//  say that something wasn't meant for it:
+//
+//    <stay_quiet/>
+//
 //  Coordinates are pixels in the screenshot Claude saw (top-left origin). Any
 //  mark may add screen="N" to target another monitor.
 //
@@ -89,6 +94,8 @@ nonisolated enum ClickyInlineMarkParserOutput: Sendable, Equatable {
     case sessionReadRequest(sessionIDWrittenByClaude: String, rawTagText: String)
     /// Claude asked to save, replace or forget a note in its long-term memory.
     case memoryWriteRequest(ClickyMemoryWriteRequest, rawTagText: String)
+    /// Claude decided that what the open microphone heard wasn't meant for it.
+    case stayQuietRequest
 }
 
 nonisolated struct ClickyInlineMarkParser {
@@ -96,9 +103,10 @@ nonisolated struct ClickyInlineMarkParser {
     static let sessionReadRequestTagName = "read_session"
     static let rememberTagName = "remember"
     static let forgetTagName = "forget"
+    static let stayQuietTagName = "stay_quiet"
     static let recognizedTagNames = [
         "point", "circle", "underline", "highlight", "arrow", "clear", "board", "draw",
-        sessionReadRequestTagName, rememberTagName, forgetTagName,
+        sessionReadRequestTagName, rememberTagName, forgetTagName, stayQuietTagName,
     ]
 
     /// Tags longer than this are assumed to be broken and dropped.
@@ -326,6 +334,9 @@ nonisolated struct ClickyInlineMarkParser {
         let tagName = fullTagText.dropFirst().prefix(while: { $0 != " " && $0 != "/" && $0 != ">" && $0 != "\n" })
         if tagName == Self.sessionReadRequestTagName {
             return Self.parseSessionReadRequest(fromFullTagText: fullTagText)
+        }
+        if tagName == Self.stayQuietTagName {
+            return .stayQuietRequest
         }
         if tagName == Self.forgetTagName {
             guard let noteID = Self.attributes(inFullTagText: fullTagText)["id"]?.trimmingCharacters(in: .whitespaces),

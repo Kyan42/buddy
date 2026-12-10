@@ -151,6 +151,12 @@ final class StreamingSentenceSpeaker: NSObject {
     private var marksWaitingForTheirSentence: [(mark: ClickyParsedScreenMark, characterOffsetInBuffer: Int)] = []
     private var numberOfSentencesQueuedInReply = 0
     private var mostRecentlyQueuedSentence: SentenceQueuedForSpeaking?
+    /// Every sentence of this reply so far, and how far the voice has got in
+    /// them. Kept after the reply ends, until the next one begins.
+    private var sentenceTextsInReply: [String] = []
+    private var highestSentenceIndexStarted = -1
+    /// The first audio buffer of each sentence, to tell which sentence is playing.
+    private var firstPocketBufferOfSentence: [(bufferSequenceNumber: Int, sentenceIndex: Int)] = []
     private var hasAnnouncedFirstSentenceForCurrentReply = false
     /// True once Claude finished streaming this reply (finishReply was called).
     private var hasReplyFinishedStreaming = true
@@ -235,6 +241,25 @@ final class StreamingSentenceSpeaker: NSObject {
             guard let preferredAppleVoice else { return "apple-speech: system default" }
             return "apple-speech: \(preferredAppleVoice.name) (\(preferredAppleVoice.language), quality \(preferredAppleVoice.quality.rawValue))"
         }
+    }
+
+    /// The sentences the user has heard, or begun to hear, in this reply. After
+    /// an interruption this is how much of the answer actually came across.
+    /// Ask before stopping the voice.
+    var sentencesHeardSoFar: [String] {
+        if let sentencePlayingNow = firstPocketBufferOfSentence
+            .last(where: { $0.bufferSequenceNumber <= highestPocketBufferSequenceNumberStarted }) {
+            highestSentenceIndexStarted = max(highestSentenceIndexStarted, sentencePlayingNow.sentenceIndex)
+        }
+        return Array(sentenceTextsInReply.prefix(highestSentenceIndexStarted + 1))
+    }
+
+    /// What the microphone may be picking up of Buddy's voice right now: the
+    /// sentence being said, the two before it, and the next one.
+    var textBeingSpokenAroundNow: String {
+        let numberOfSentencesHeard = sentencesHeardSoFar.count
+        let firstSentence = max(0, numberOfSentencesHeard - 3)
+        return sentenceTextsInReply.dropFirst(firstSentence).prefix(4).joined(separator: " ")
     }
 
     // MARK: - Feeding text and marks
@@ -329,6 +354,9 @@ final class StreamingSentenceSpeaker: NSObject {
         marksWaitingForTheirSentence.removeAll()
         numberOfSentencesQueuedInReply = 0
         mostRecentlyQueuedSentence = nil
+        sentenceTextsInReply = []
+        highestSentenceIndexStarted = -1
+        firstPocketBufferOfSentence = []
 
         appleSentencesByUtteranceIdentifier.removeAll()
         speechSynthesizer.stopSpeaking(at: .immediate)
@@ -426,6 +454,7 @@ final class StreamingSentenceSpeaker: NSObject {
         )
         numberOfSentencesQueuedInReply += 1
         mostRecentlyQueuedSentence = queuedSentence
+        sentenceTextsInReply.append(trimmedSentenceText)
 
         ClickyLocalTelemetry.shared.recordEvent("voice_sentence_queued", fields: [
             "backend": currentReplyBackend.rawValue,
@@ -619,6 +648,7 @@ final class StreamingSentenceSpeaker: NSObject {
 
             if !isPauseBeforeSentence && !hasLoggedFirstAudioForThisSentence {
                 hasLoggedFirstAudioForThisSentence = true
+                firstPocketBufferOfSentence.append((bufferSequenceNumber, queuedSentence.sentenceIndexInReply))
                 ClickyLocalTelemetry.shared.recordEvent("voice_sentence_first_audio", fields: [
                     "backend": ReplyVoiceBackend.pocketTTS.rawValue,
                     "sentenceIndex": queuedSentence.sentenceIndexInReply,
@@ -824,6 +854,7 @@ final class StreamingSentenceSpeaker: NSObject {
     private func handleAppleUtteranceStarted(utteranceIdentifier: ObjectIdentifier) {
         // Ignore stray callbacks from a reply that was already stopped.
         guard let startedSentence = appleSentencesByUtteranceIdentifier[utteranceIdentifier] else { return }
+        highestSentenceIndexStarted = max(highestSentenceIndexStarted, startedSentence.sentenceIndexInReply)
         announceFirstAudioIfNeeded()
         fireAppleSentenceMarks(in: startedSentence, upToCharacterOffset: 0, clockSource: "apple-sentence-start")
     }
