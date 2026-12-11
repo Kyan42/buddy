@@ -11,8 +11,9 @@ func id(_ n: Int) -> String { String(format: "00000000-0000-0000-0000-%012d", n)
 write(".claude/projects/a/\(id(1)).jsonl", "{\"type\":\"ai-title\",\"aiTitle\":\"Old name\"}\n{\"type\":\"user\",\"cwd\":\"/tmp/show\",\"permissionMode\":\"plan\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Live Nation concert scraper\"}\n{\"type\":\"user\",\"cwd\":\"/tmp/show\",\"permissionMode\":\"auto\"}\n", daysAgo: 3)
 write(".claude/projects/b/\(id(2)).jsonl", "{\"type\":\"ai-title\",\"aiTitle\":\"x\"}\n{\"type\":\"custom-title\",\"customTitle\":\"Canvas helper\"}\n", daysAgo: 1)
 write(".claude/projects/b/\(id(3)).jsonl", "{\"type\":\"user\"}\n", daysAgo: 1)
-write(".codex/session_index.jsonl", [(11, "micro (7)"), (12, "micro (8)"), (13, "Connect Canvas for school updates (2)"), (14, "Map Live Nation concert workflow"), (15, "microphone test"), (16, "first name")].map { "{\"id\":\"\(id($0.0))\",\"thread_name\":\"\($0.1)\"}" }.joined(separator: "\n") + "\n{\"id\":\"\(id(16))\",\"thread_name\":\"Resume edits\"}\n", daysAgo: 0)
+write(".codex/session_index.jsonl", [(11, "micro (7)"), (12, "micro (8)"), (13, "Connect Canvas for school updates (2)"), (14, "Map Live Nation concert workflow"), (15, "microphone test"), (16, "first name"), (17, "Old packed chat")].map { "{\"id\":\"\(id($0.0))\",\"thread_name\":\"\($0.1)\"}" }.joined(separator: "\n") + "\n{\"id\":\"\(id(16))\",\"thread_name\":\"Resume edits\"}\n", daysAgo: 0)
 for (n, days) in [(11, 5.0), (12, 1.0), (13, 2.0), (15, 0.1), (16, 4.0)] { write(".codex/sessions/2026/12/10/rollout-2026-12-10T00-00-00-\(id(n)).jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"\(id(n))\",\"cwd\":\"/tmp/work\"}}\n", daysAgo: days) }
+write(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-\(id(17)).jsonl.zst", "packed", daysAgo: 60)
 let messenger = ClickyChatMessenger(homeFolder: home)
 func found(_ name: String, _ app: ClickyOtherChat.App? = nil) -> String { switch messenger.find(name, in: app) { case .found(let c): return c.title; case .several(let c): return "several: " + c.map { $0.title }.joined(separator: ", "); case .onlyElsewhere(let t): return "elsewhere: " + t; case .none: return "none" } }
 check(found("micro") == "micro (8)", "the newest part of a numbered chat, not a name that contains it: \(found("micro"))")
@@ -20,6 +21,7 @@ check(found("my live nation chat") == "Live Nation concert scraper", "by part of
 check(found("live nation", .chatgpt) == "elsewhere: Map Live Nation concert workflow", "says when it isn't saved here")
 check(found("canvas").hasPrefix("several: Canvas helper, Connect Canvas"), "asks when different chats fit: \(found("canvas"))")
 check(found("canvas", .chatgpt) == "Connect Canvas for school updates (2)", "the app narrows it down")
+check(found("old packed") == "Old packed chat", "chats the app has compressed")
 check(found("resume edits") == "Resume edits" && found("first name") == "none" && found("biology") == "none" && found("my chat") == "none", "renamed, unknown and empty names")
 if case .found(let chat) = messenger.find("live nation", in: .claude) { check(chat.permissionMode == "auto" && chat.folderPath == "/tmp/show" && chat.id == id(1), "its folder and its own permission setting") } else { check(false, "live nation") }
 try? FileManager.default.removeItem(at: home)

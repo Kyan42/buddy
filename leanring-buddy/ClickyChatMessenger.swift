@@ -20,6 +20,7 @@
 //
 
 import Foundation
+import SQLite3
 
 nonisolated struct ClickyOtherChat: Sendable, Equatable {
     enum App: String, Sendable { case claude, chatgpt }
@@ -151,23 +152,39 @@ nonisolated final class ClickyChatMessenger: @unchecked Sendable {
         var fileURLsByID: [String: URL] = [:]
         let enumerator = FileManager.default.enumerator(at: codexFolder.appendingPathComponent("sessions"), includingPropertiesForKeys: [.contentModificationDateKey])
         while let fileURL = enumerator?.nextObject() as? URL {
-            guard fileURL.pathExtension == "jsonl" else { continue }
-            fileURLsByID[String(fileURL.deletingPathExtension().lastPathComponent.suffix(36))] = fileURL
+            // The app compresses chats that haven't been used for a while (.jsonl.zst).
+            let fileName = fileURL.lastPathComponent
+            guard let suffix = [".jsonl", ".jsonl.zst"].first(where: { fileName.hasSuffix($0) }) else { continue }
+            fileURLsByID[String(fileName.dropLast(suffix.count).suffix(36))] = fileURL
         }
+        let folderPathsByID = chatGPTFolderPaths()
         let savedHere = titlesByID.compactMap { id, title -> ClickyOtherChat? in
             guard let fileURL = fileURLsByID[id],
                   let modifiedAt = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return nil }
-            var folderPath: String?
-            if let fileHandle = try? FileHandle(forReadingFrom: fileURL) {
-                let beginning = (try? fileHandle.read(upToCount: 400_000)) ?? Data()
-                try? fileHandle.close()
-                let firstLine = beginning.prefix { $0 != UInt8(ascii: "\n") }
-                let firstEntry = (try? JSONSerialization.jsonObject(with: firstLine)) as? [String: Any]
-                folderPath = (firstEntry?["payload"] as? [String: Any])?["cwd"] as? String
-            }
-            return ClickyOtherChat(app: .chatgpt, id: id, title: title, lastActiveAt: modifiedAt, fileURL: fileURL, folderPath: folderPath, permissionMode: nil)
+            return ClickyOtherChat(app: .chatgpt, id: id, title: title, lastActiveAt: modifiedAt, fileURL: fileURL, folderPath: folderPathsByID[id], permissionMode: nil)
         }
         return (savedHere, titlesByID.filter { fileURLsByID[$0.key] == nil }.map { $0.value })
+    }
+
+    /// Which folder each chat works in, from the app's own list of chats.
+    private func chatGPTFolderPaths() -> [String: String] {
+        let databaseNames = ((try? FileManager.default.contentsOfDirectory(atPath: codexFolder.path)) ?? [])
+            .filter { $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+        guard let databaseName = databaseNames.first else { return [:] }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard sqlite3_open_v2(codexFolder.appendingPathComponent(databaseName).path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [:] }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, "SELECT id, cwd FROM threads", -1, &statement, nil) == SQLITE_OK else { return [:] }
+        var folderPathsByID: [String: String] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let id = sqlite3_column_text(statement, 0), let folderPath = sqlite3_column_text(statement, 1) {
+                folderPathsByID[String(cString: id)] = String(cString: folderPath)
+            }
+        }
+        return folderPathsByID
     }
 
     // MARK: - Sending
