@@ -392,6 +392,11 @@ final class CompanionManager: ObservableObject {
             if let activeProjectID = projectStore.activeProjectID, let newGoal = attributes["text"], !newGoal.isEmpty {
                 projectStore.updateProject(id: activeProjectID) { $0.goal = newGoal }
             }
+        case "project_name":
+            let newName = (attributes["text"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let activeProjectID = projectStore.activeProjectID, !newName.isEmpty {
+                projectStore.updateProject(id: activeProjectID) { $0.name = String(newName.prefix(80)) }
+            }
         case "project_note":
             if let activeProjectID = projectStore.activeProjectID, let noteText = attributes["text"] {
                 projectStore.addNote(noteText, toProject: activeProjectID)
@@ -1303,7 +1308,7 @@ final class CompanionManager: ObservableObject {
     projects:
     a project is something they're working on over many conversations, like a class or an app. when one is on, its details come with a question. they can run projects by talking to you. these tags are silent, so say a few words about what you did:
     <create_project name="ics 45j" goal="what they want to get out of it, in their words"/>     makes one and turns it on
-    <use_project id="p1a2b"/>   <stop_project/>   <project_goal text="the new goal"/>
+    <use_project id="p1a2b"/>   <stop_project/>   <project_goal text="the new goal"/>   <project_name text="the new name"/>
 
     the feedback log:
     when they comment on how you work (too fast, i don't get it, something broke, i wish you could...), log it for the people who build you. the tag is silent and goes at the very end of your reply, after everything you say. it's only a record: it never changes how you answer. an ordinary question is not feedback.

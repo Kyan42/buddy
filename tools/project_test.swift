@@ -25,6 +25,9 @@ MainActor.assumeIsolated {
     check(reopened.projects.count == 2 && reopened.activeProject?.notes.first?.text == "covered recursion", "still there after a restart")
     for number in 0..<70 { store.addNote("note \(number)", toProject: java.id) }
     check(store.activeProject!.notes.count == 60 && store.activeProject!.notes.last!.text == "note 69", "old notes make room")
+    store.setProjectsOn(false); check(store.activeProjectID == nil, "switch off means no project")
+    store.setProjectsOn(true); check(store.activeProjectID == java.id, "switch on brings back the one used last")
+    store.deleteProject(id: java.id); store.setProjectsOn(true); check(store.activeProjectID == other.id, "if that one is gone, another")
     store.setActiveProject(id: "nonsense"); check(store.activeProjectID == nil, "an unknown project turns projects off")
 }
 

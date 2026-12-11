@@ -92,6 +92,9 @@ struct CompanionPanelView: View {
         }
         .frame(width: 320)
         .background(panelBackground)
+        // The panel is always dark. In light mode its menus, switches and links were
+        // drawn in black on black.
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Header
@@ -894,42 +897,76 @@ struct CompanionPanelView: View {
 
 }
 
-/// Which project is on. Its own view, because it follows the project store.
+/// Projects on or off, and which one. Its own view, because it follows the
+/// project store.
 private struct ClickyProjectPickerRow: View {
     let companionManager: CompanionManager
     @ObservedObject var projectStore: ClickyProjectStore
 
     var body: some View {
-        HStack {
-            Text("Project")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(DS.Colors.textSecondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Project")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(DS.Colors.textSecondary)
 
-            Spacer()
+                Spacer()
 
-            Menu {
-                Picker("Project", selection: Binding(
-                    get: { projectStore.activeProjectID },
-                    set: { projectStore.setActiveProject(id: $0) }
-                )) {
-                    Text("Off").tag(String?.none)
-                    ForEach(projectStore.projects) { project in
-                        Text(project.name).tag(String?.some(project.id))
-                    }
+                if projectStore.projects.isEmpty {
+                    smallTextButton("Make one")
+                } else {
+                    Toggle("Project", isOn: Binding(
+                        get: { projectStore.activeProjectID != nil },
+                        set: { projectStore.setProjectsOn($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .tint(DS.Colors.success)
                 }
-                .pickerStyle(.inline)
-                .labelsHidden()
-                Divider()
-                Button("Edit projects") { companionManager.openProjectsWindow() }
-            } label: {
-                Text(projectStore.activeProject?.name ?? "Off")
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .frame(maxWidth: 190, alignment: .trailing)
+
+            if !projectStore.projects.isEmpty {
+                // Shown while projects are off too: picking one turns it on.
+                VStack(spacing: 4) {
+                    ForEach(projectStore.projects) { project in projectButton(project) }
+                }
+                smallTextButton("Edit projects")
+            }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
+    }
+
+    private func projectButton(_ project: ClickyProject) -> some View {
+        let isInUse = project.id == projectStore.activeProjectID
+        return Button {
+            projectStore.setActiveProject(id: project.id)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isInUse ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(isInUse ? DS.Colors.success : DS.Colors.textTertiary)
+                Text(project.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(isInUse ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(isInUse ? 0.12 : 0.04)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+        .accessibilityAddTraits(isInUse ? .isSelected : [])
+    }
+
+    private func smallTextButton(_ title: String) -> some View {
+        Button(title) { companionManager.openProjectsWindow() }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundColor(DS.Colors.textSecondary)
+            .pointerCursor()
     }
 }

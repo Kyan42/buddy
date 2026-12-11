@@ -45,6 +45,7 @@ final class ClickyProjectStore: ObservableObject {
     private let directoryURL: URL
     private let userDefaults: UserDefaults
     private static let activeProjectKey = "activeProjectID"
+    private static let lastUsedProjectKey = "lastUsedProjectID"
     static let maximumNotesPerProject = 60
     private static let maximumNoteLength = 300
 
@@ -95,6 +96,16 @@ final class ClickyProjectStore: ObservableObject {
         guard newActiveProjectID != activeProjectID else { return }
         activeProjectID = newActiveProjectID
         userDefaults.set(newActiveProjectID, forKey: Self.activeProjectKey)
+        if let newActiveProjectID { userDefaults.set(newActiveProjectID, forKey: Self.lastUsedProjectKey) }
+    }
+
+    /// The panel's switch: off is no project, on is the one used last.
+    func setProjectsOn(_ shouldBeOn: Bool) {
+        let lastUsedProjectID = activeProjectID ?? userDefaults.string(forKey: Self.lastUsedProjectKey)
+        // Remembered here too, for a project that was turned on before this key existed.
+        if let lastUsedProjectID { userDefaults.set(lastUsedProjectID, forKey: Self.lastUsedProjectKey) }
+        let projectToUse = projects.first { $0.id == lastUsedProjectID } ?? projects.last
+        setActiveProject(id: shouldBeOn ? projectToUse?.id : nil)
     }
 
     func updateProject(id: String, change: (inout ClickyProject) -> Void) {

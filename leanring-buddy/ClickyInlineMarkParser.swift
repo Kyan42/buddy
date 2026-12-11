@@ -118,7 +118,7 @@ nonisolated struct ClickyInlineMarkParser {
     static let stayQuietTagName = "stay_quiet"
     static let appRequestTagNames = [
         "feedback",
-        "create_project", "use_project", "stop_project", "project_goal", "project_note",
+        "create_project", "use_project", "stop_project", "project_goal", "project_name", "project_note",
         "focus_files", "read_project_notes", "add_open_file", "read_file", "search_files",
     ]
     static let recognizedTagNames = appRequestTagNames + [
