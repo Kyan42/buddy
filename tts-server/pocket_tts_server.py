@@ -39,6 +39,7 @@ asks for the key without showing it):
 Go back to the local voice only:
     security delete-generic-password -s buddy-elevenlabs-api-key
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -87,10 +88,45 @@ except Exception:
     local_model_path = snapshot_download(MODEL_REPO)
 voice_model = load_model(local_model_path)
 sample_rate = int(getattr(voice_model, "sample_rate", 24000))
-# One lock for both models: MLX shares the GPU, and Clicky never needs to
-# speak and transcribe at the same moment (it stops talking when you press
-# push-to-talk), so taking turns costs nothing and avoids surprises.
-model_lock = threading.Lock()
+# One model at a time: MLX shares the GPU. In hands-free conversation the user can
+# talk while Buddy does, so transcribing goes first: speech is made in short
+# pieces, and between two pieces it lets a waiting transcription through.
+# (Holding on for whole sentences made "stop" take seconds to be heard.)
+class ModelTurns:
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._is_busy = False
+        self._transcriptions_waiting = 0
+
+    @contextlib.contextmanager
+    def transcribing(self):
+        with self._condition:
+            self._transcriptions_waiting += 1
+            self._condition.wait_for(lambda: not self._is_busy)
+            self._transcriptions_waiting -= 1
+            self._is_busy = True
+        try:
+            yield
+        finally:
+            self._finish()
+
+    @contextlib.contextmanager
+    def speaking(self):
+        with self._condition:
+            self._condition.wait_for(lambda: not self._is_busy and self._transcriptions_waiting == 0)
+            self._is_busy = True
+        try:
+            yield
+        finally:
+            self._finish()
+
+    def _finish(self):
+        with self._condition:
+            self._is_busy = False
+            self._condition.notify_all()
+
+
+model_turns = ModelTurns()
 
 # The speech-to-text model loads on a background thread after the server is
 # ready. Until then /transcribe answers 503 and Clicky uses Apple Speech.
@@ -113,7 +149,7 @@ def load_transcriber_in_background():
         # Clicky runs us with HF_HUB_OFFLINE=1, so this reads the local cache.
         loaded_model = load_speech_to_text_model(TRANSCRIBER_MODEL_REPO)
         # Warm-up compiles the MLX kernels so the first real push-to-talk is fast.
-        with model_lock:
+        with model_turns.transcribing():
             loaded_model.generate(mx.zeros((TRANSCRIBER_SAMPLE_RATE,), dtype=mx.float32))
         transcriber_model = loaded_model
     except Exception as loading_error:
@@ -249,16 +285,19 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_speech_headers("pocket-tts")
-        with model_lock:
-            try:
-                for generated_chunk in voice_model.generate(
-                    text=text_to_speak, stream=True, streaming_interval=STREAMING_INTERVAL_SECONDS
-                ):
-                    self.wfile.write(float_audio_to_pcm16_bytes(generated_chunk.audio))
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                # Clicky hung up (the user talked over it). Stop generating.
-                pass
+        chunks = iter(voice_model.generate(text=text_to_speak, stream=True, streaming_interval=STREAMING_INTERVAL_SECONDS))
+        try:
+            while True:
+                with model_turns.speaking():
+                    generated_chunk = next(chunks, None)
+                    audio_bytes = None if generated_chunk is None else float_audio_to_pcm16_bytes(generated_chunk.audio)
+                if audio_bytes is None:
+                    break
+                self.wfile.write(audio_bytes)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # Clicky hung up (the user talked over it). Stop generating.
+            pass
 
     def _send_speech_headers(self, voice_backend: str):
         self.send_response(200)
@@ -299,7 +338,7 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
         if pcm16_audio_bytes:
             audio_samples = np.frombuffer(pcm16_audio_bytes, dtype="<i2").astype(np.float32) / 32768.0
             audio_seconds = len(audio_samples) / TRANSCRIBER_SAMPLE_RATE
-            with model_lock:
+            with model_turns.transcribing():
                 try:
                     transcription_result = transcriber_model.generate(
                         mx.array(audio_samples),

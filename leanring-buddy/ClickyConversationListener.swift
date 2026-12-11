@@ -42,12 +42,13 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     var onUserAskedForQuiet: (() -> Void)?
     var onUserFinishedTurn: ((_ transcript: String) -> Void)?
     var onLoudnessChanged: ((_ loudness: Float) -> Void)?
-    /// The microphone stopped working and could not be brought back.
+    /// The microphone is open: from now on the user is heard.
+    var onListeningStarted: (() -> Void)?
+    /// The microphone couldn't be opened, or stopped working for good.
     var onListeningFailed: ((_ reason: String) -> Void)?
 
     private let localVoiceServer: LocalVoiceServer
-    /// Everything below is only touched on this queue, except the audio engine
-    /// and its helpers, which belong to the main thread.
+    /// The turns, and everything about what is being said, belong to this queue.
     private let stateQueue = DispatchQueue(label: "clicky.conversation.listener")
 
     private var turnDetector = ClickyConversationTurnDetector()
@@ -68,18 +69,24 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     private var hasLongPausePassed = false
     private var lastLoudnessReportDate = Date.distantPast
 
-    // Main thread only.
+    /// The microphone belongs to this queue. Opening one with voice processing
+    /// takes about a second, and on the main thread that froze the cursor.
+    private let microphoneQueue = DispatchQueue(label: "clicky.conversation.microphone", qos: .userInitiated)
+    private var isMicrophoneWanted = false
     private var audioEngine: AVAudioEngine?
     private var engineConfigurationObserver: NSObjectProtocol?
-    private var healthCheckTimer: Timer?
+    private var healthCheckTimer: DispatchSourceTimer?
     private var isUsingVoiceProcessing = false
     private var voiceProcessingFailedBefore = false
     private var numberOfRestartsInARow = 0
+    private var resumeDates: [Date] = []
     private var engineStartDate = Date()
+
+    /// Main thread only.
     private(set) var isListening = false
 
     /// When audio last arrived, and last was anything but pure silence. Written
-    /// on the audio thread, read on the main thread.
+    /// on the audio thread, read on the microphone queue.
     private let audioArrivalLock = NSLock()
     private var lastAudioDate = Date.distantPast
     private var lastNonZeroAudioDate = Date.distantPast
@@ -96,25 +103,35 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
 
     // MARK: - On and off (main thread)
 
-    func start() throws {
+    /// Returns at once; `onListeningStarted` or `onListeningFailed` follows.
+    func start() {
         guard !isListening else { return }
-        localVoiceServer.startIfNeeded()
-        stateQueue.sync { forgetCurrentTurn() }
-        numberOfRestartsInARow = 0
-        try startAudioEngine()
         isListening = true
-        healthCheckTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.checkThatAudioIsArriving()
+        localVoiceServer.startIfNeeded()
+        stateQueue.async { self.forgetCurrentTurn() }
+        microphoneQueue.async {
+            self.isMicrophoneWanted = true
+            self.numberOfRestartsInARow = 0
+            do {
+                try self.startAudioEngine()
+            } catch {
+                self.giveUp(reason: "\(error.localizedDescription)")
+                return
+            }
+            let newHealthCheckTimer = DispatchSource.makeTimerSource(queue: self.microphoneQueue)
+            newHealthCheckTimer.schedule(deadline: .now() + 1, repeating: 1)
+            newHealthCheckTimer.setEventHandler { [weak self] in self?.checkThatAudioIsArriving() }
+            newHealthCheckTimer.resume()
+            self.healthCheckTimer = newHealthCheckTimer
+            self.reportWhenListening(until: Date().addingTimeInterval(5))
         }
     }
 
     func stop() {
         guard isListening else { return }
         isListening = false
-        healthCheckTimer?.invalidate()
-        healthCheckTimer = nil
-        stopAudioEngine()
-        stateQueue.sync { forgetCurrentTurn() }
+        microphoneQueue.async { self.closeMicrophone() }
+        stateQueue.async { self.forgetCurrentTurn() }
     }
 
     func updateBuddyActivity(_ newBuddyActivity: ClickyConversationBuddyActivity) {
@@ -128,7 +145,35 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
         }
     }
 
-    // MARK: - Microphone (main thread)
+    // MARK: - Microphone (microphoneQueue)
+
+    private func closeMicrophone() {
+        isMicrophoneWanted = false
+        healthCheckTimer?.cancel()
+        healthCheckTimer = nil
+        stopAudioEngine()
+    }
+
+    /// Opening the microphone isn't over when the engine starts: macOS usually
+    /// stops it once more. Wait until sound has really been coming in.
+    private func reportWhenListening(until deadline: Date) {
+        guard isMicrophoneWanted else { return }
+        let secondsOfAudio = audioArrivalLock.withLock { lastAudioDate.timeIntervalSince(engineStartDate) }
+        guard (audioEngine?.isRunning == true && secondsOfAudio > 0.3) || Date() > deadline else {
+            microphoneQueue.asyncAfter(deadline: .now() + 0.1) { self.reportWhenListening(until: deadline) }
+            return
+        }
+        DispatchQueue.main.async { if self.isListening { self.onListeningStarted?() } }
+    }
+
+    private func giveUp(reason: String) {
+        closeMicrophone()
+        DispatchQueue.main.async {
+            guard self.isListening else { return }
+            self.isListening = false
+            self.onListeningFailed?(reason)
+        }
+    }
 
     private func startAudioEngine() throws {
         stopAudioEngine()
@@ -159,7 +204,34 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
                 AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
         }
         isUsingVoiceProcessing = useVoiceProcessing
+        try installTap(on: newAudioEngine)
 
+        // Headphones plugged in, AirPods connected, another input chosen. Opening
+        // the microphone with voice processing also causes one.
+        engineConfigurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: newAudioEngine, queue: nil
+        ) { [weak self, weak newAudioEngine] _ in
+            // Changes come in bursts; let them settle.
+            self?.microphoneQueue.asyncAfter(deadline: .now() + 0.25) {
+                guard let self, let newAudioEngine, self.isMicrophoneWanted, self.audioEngine === newAudioEngine else { return }
+                self.resumeAfterConfigurationChange(newAudioEngine)
+            }
+        }
+        try start(newAudioEngine)
+    }
+
+    private func start(_ engine: AVAudioEngine) throws {
+        engine.prepare()
+        try engine.start()
+        engineStartDate = Date()
+        audioArrivalLock.withLock {
+            lastAudioDate = Date()
+            lastNonZeroAudioDate = Date()
+        }
+    }
+
+    private func installTap(on engine: AVAudioEngine) throws {
+        let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let firstChannelFormat = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1) else {
@@ -176,21 +248,6 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
             self.noteAudioArrived(isSilent: !pcm16Audio.contains(where: { $0 != 0 }))
             self.stateQueue.async { self.handleAudio(pcm16Audio) }
         }
-
-        // Headphones plugged in, AirPods connected, another input chosen.
-        engineConfigurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: newAudioEngine, queue: .main
-        ) { [weak self] _ in
-            self?.restartAudioEngineSoon()
-        }
-
-        newAudioEngine.prepare()
-        try newAudioEngine.start()
-        engineStartDate = Date()
-        audioArrivalLock.withLock {
-            lastAudioDate = Date()
-            lastNonZeroAudioDate = Date()
-        }
     }
 
     private func stopAudioEngine() {
@@ -203,27 +260,38 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
         audioEngine = nil
     }
 
-    private func restartAudioEngineSoon() {
-        let engineThatChanged = audioEngine
-        // Device changes come in bursts; let them settle.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, self.isListening, self.audioEngine === engineThatChanged else { return }
-            // Starting voice processing reports a change of its own. If audio is
-            // flowing there is nothing to repair.
-            let secondsSinceAudio = self.audioArrivalLock.withLock { Date().timeIntervalSince(self.lastAudioDate) }
-            if engineThatChanged?.isRunning == true && secondsSinceAudio < 0.3 { return }
-            self.restartAudioEngine(reason: "audio device changed")
+    /// macOS stops the engine when the audio setup changes. The same engine can
+    /// simply go on. (Making a new one changes the setup again: that went round
+    /// in circles, and the microphone never got to listen.)
+    private func resumeAfterConfigurationChange(_ engine: AVAudioEngine) {
+        guard !engine.isRunning else { return }
+        // One or two are normal when the microphone opens or a device changes.
+        resumeDates = resumeDates.filter { Date().timeIntervalSince($0) < 10 } + [Date()]
+        guard resumeDates.count <= 4 else {
+            resumeDates = []
+            voiceProcessingFailedBefore = true
+            restartAudioEngine(reason: "the audio setup keeps changing")
+            return
+        }
+        do {
+            engine.inputNode.removeTap(onBus: 0)
+            try installTap(on: engine)
+            try start(engine)
+            ClickyLocalTelemetry.shared.recordEvent("conversation_microphone_resumed", fields: [:])
+        } catch {
+            restartAudioEngine(reason: "audio device changed")
         }
     }
 
     private func restartAudioEngine(reason: String) {
         numberOfRestartsInARow += 1
         ClickyLocalTelemetry.shared.recordEvent("conversation_microphone_restarted", fields: ["reason": reason])
-        guard numberOfRestartsInARow <= 5 else {
-            stop()
-            onListeningFailed?(reason)
+        guard numberOfRestartsInARow <= 4 else {
+            giveUp(reason: reason)
             return
         }
+        // Twice in a row: try it without voice processing.
+        if numberOfRestartsInARow >= 2 { voiceProcessingFailedBefore = true }
         stateQueue.async { self.forgetCurrentTurn() }
         do {
             try startAudioEngine()
@@ -234,7 +302,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     }
 
     private func checkThatAudioIsArriving() {
-        guard isListening else { return }
+        guard isMicrophoneWanted else { return }
         let (secondsSinceAudio, secondsSinceSound) = audioArrivalLock.withLock {
             (Date().timeIntervalSince(lastAudioDate), Date().timeIntervalSince(lastNonZeroAudioDate))
         }
@@ -415,6 +483,13 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     // MARK: - Transcription
 
     private func transcribe(_ pcm16Audio: Data) async throws -> String {
+        let startDate = Date()
+        defer {
+            let milliseconds = Int(Date().timeIntervalSince(startDate) * 1000)
+            if milliseconds > 1500 {
+                ClickyLocalTelemetry.shared.recordEvent("conversation_transcription_slow", fields: ["ms": milliseconds, "audioBytes": pcm16Audio.count])
+            }
+        }
         guard let readyInfo = localVoiceServer.currentReadyInfo else {
             throw ClickyConversationListenerError(message: "the local voice server isn't ready")
         }

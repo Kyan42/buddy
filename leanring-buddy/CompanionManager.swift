@@ -287,7 +287,7 @@ final class CompanionManager: ObservableObject {
                 model: selectedModel, effort: selectedEffortLevel, pace: selectedSpeechPace.rawValue
             ))
             recordInteractionEvent("feedback_logged", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
-        case "read_file", "search_files", "add_open_file", "focus_files", "read_project_notes":
+        case "read_file", "search_files", "add_open_file", "focus_files", "read_project_notes", "find_files", "add_files":
             handleProjectFileRequest(appRequest, interactionID: interactionID)
         default:
             handleProjectChangeRequest(appRequest, interactionID: interactionID)
@@ -307,6 +307,8 @@ final class CompanionManager: ObservableObject {
     /// told again when that changed or the process is a new one.
     private var projectNoteKnownToClaude: (voiceSession: ObjectIdentifier, note: String)?
     private var projectNoteSentWithCurrentQuestion: (voiceSession: ObjectIdentifier, note: String)?
+    /// What the last search of this Mac found, by the id Claude was given.
+    private var filesFoundByID: [String: [String]] = [:]
     private static let secondsAQuestionWaitsForProjectFiles = 2.5
 
     func openProjectsWindow(showing projectID: String) {
@@ -440,6 +442,12 @@ final class CompanionManager: ObservableObject {
     }
 
     private func makeProjectExcerpt(for appRequest: ClickyAppRequest, fileOpenOnScreen: URL?, mayChangeProject: Bool) async -> ClickyProjectExcerpt {
+        if appRequest.tagName == "find_files" {
+            let query = String((appRequest.attributes["query"] ?? "").prefix(200))
+            let found = await Task.detached(priority: .userInitiated) { ClickyFileFinder.find(query) }.value
+            filesFoundByID = ClickyFileFinder.pathsByID(of: found.files)
+            return ClickyProjectExcerpt(text: ClickyFileFinder.note(for: query, files: found.files, foldersThatCouldNotBeRead: found.foldersThatCouldNotBeRead))
+        }
         guard let activeProject = projectStore.activeProject else {
             return ClickyProjectExcerpt(text: "(no project is on, so there is nothing to read from or add to. offer to make one.)")
         }
@@ -456,6 +464,24 @@ final class CompanionManager: ObservableObject {
             // It goes back with this answer, so the next question needn't repeat it.
             if let claudeVoiceSession { projectNoteKnownToClaude = (ObjectIdentifier(claudeVoiceSession), projectNote) }
             return ClickyProjectExcerpt(text: "(added \"\(fileOpenOnScreen.lastPathComponent)\" to \"\(activeProject.name)\". the project now:)\n" + projectNote)
+        }
+        if appRequest.tagName == "add_files" {
+            // Only in a reply that hasn't read anything, so a list of files that was
+            // just found can't be added before the user has heard about it.
+            guard mayChangeProject else { return ClickyProjectExcerpt(text: "(nothing was added: ask them first, and add the files when they say yes.)") }
+            func paths(fromIDs ids: String?) -> [String] {
+                return (ids ?? "").lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).flatMap { filesFoundByID[String($0)] ?? [] }
+            }
+            let pathsToAdd = paths(fromIDs: appRequest.attributes["ids"])
+            guard !pathsToAdd.isEmpty else { return ClickyProjectExcerpt(text: "(nothing was added: those ids aren't from the files you found. find them again.)") }
+            projectStore.addPaths(pathsToAdd, toProject: activeProject.id)
+            let pathsToFocusOn = paths(fromIDs: appRequest.attributes["focus"])
+            if !pathsToFocusOn.isEmpty { projectStore.updateProject(id: activeProject.id) { $0.focusedPaths = pathsToFocusOn } }
+            loadFilesOfActiveProject()
+            await projectFilesLoadingTask?.value
+            let projectNote = await projectNoteForClaude() ?? ""
+            if let claudeVoiceSession { projectNoteKnownToClaude = (ObjectIdentifier(claudeVoiceSession), projectNote) }
+            return ClickyProjectExcerpt(text: "(added \(pathsToAdd.count) file\(pathsToAdd.count == 1 ? "" : "s") to \"\(activeProject.name)\". say so in a few words. the project now:)\n" + projectNote)
         }
         if appRequest.tagName == "read_project_notes" { return ClickyProjectFiles.notesExcerpt(of: activeProject) }
         await projectFilesLoadingTask?.value
@@ -1112,17 +1138,10 @@ final class CompanionManager: ObservableObject {
 
         guard hasMicrophonePermission, hasScreenContentPermission else { return }
         buddyDictationManager.cancelCurrentDictation(preserveDraftText: false)
-        do {
-            try conversationListener.start()
-        } catch {
-            localTelemetry.recordEvent("conversation_mode_failed", fields: ["reason": "\(error)"])
-            streamingSentenceSpeaker.speakStandaloneMessage("i couldn't open your microphone.")
-            return
-        }
         isConversationModeOn = true
+        conversationListener.start()
         showOverlayForThisInteractionIfHidden()
         localTelemetry.recordEvent("conversation_mode_changed", fields: ["isOn": true])
-        NSSound(named: "Tink")?.play()
         conversationActivityTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.tellConversationListenerWhatBuddyIsDoing()
@@ -1132,6 +1151,11 @@ final class CompanionManager: ObservableObject {
 
     private func makeConversationListener() -> ClickyConversationListener {
         let listener = ClickyConversationListener(localVoiceServer: localVoiceServer)
+        listener.onListeningStarted = { [weak self] in
+            // The sound means "go ahead", so it waits until the user can be heard.
+            guard let self, self.isConversationModeOn else { return }
+            NSSound(named: "Tink")?.play()
+        }
         listener.onUserStartedTalking = { [weak self] in
             // While Buddy is busy, wait until it is clear that it's the user.
             guard let self, self.isConversationModeOn, self.voiceState == .idle, !self.isClickySpeakingAloud else { return }
@@ -1157,13 +1181,16 @@ final class CompanionManager: ObservableObject {
         listener.onLoudnessChanged = { [weak self] loudness in
             guard let self, self.isConversationModeOn else { return }
             let level = self.voiceState == .listening ? min(max(CGFloat(loudness) * 10.2, 0), 1) : 0
-            self.currentAudioPowerLevel = max(level, self.currentAudioPowerLevel * 0.72)
+            let smoothedLevel = max(level, self.currentAudioPowerLevel * 0.72)
+            let newLevel = smoothedLevel < 0.01 ? 0 : smoothedLevel
+            // Setting it redraws the cursor and the panel, even to the same value.
+            if newLevel != self.currentAudioPowerLevel { self.currentAudioPowerLevel = newLevel }
         }
         listener.onListeningFailed = { [weak self] reason in
             guard let self else { return }
             self.setConversationModeOn(false)
             self.localTelemetry.recordEvent("conversation_mode_failed", fields: ["reason": reason])
-            self.streamingSentenceSpeaker.speakStandaloneMessage("i lost your microphone, so i turned hands-free off.")
+            self.streamingSentenceSpeaker.speakStandaloneMessage("i can't hear your microphone, so i turned hands-free off.")
         }
         return listener
     }
@@ -1317,6 +1344,7 @@ final class CompanionManager: ObservableObject {
     a project is something they're working on over many conversations, like a class or an app. when one is on, its details come with a question. they can run projects by talking to you. these tags are silent, so say a few words about what you did:
     <create_project name="ics 45j" goal="what they want to get out of it, in their words"/>     makes one and turns it on
     <use_project id="p1a2b"/>   <stop_project/>   <project_goal text="the new goal"/>   <project_name text="the new name"/>
+    when they ask you to find files on their mac, like lecture slides for a class, say a quick word, write <find_files query="mgmt 148 | financial institutions"/> and stop there. it looks at file and folder names: use only words likely to be in them, not "slides" or "lectures", and put | between different ways the files may be named. the list arrives as the next message. tell them what you found and ask. when they say yes, write <add_files ids="f12ab34, f56cd78" focus="f12ab34"/> (after <create_project/> if they want a new one) and stop there again. ids can be files or whole folders. focus is optional, for files they said to concentrate on.
 
     the feedback log:
     when they comment on how you work (too fast, i don't get it, something broke, i wish you could...), log it for the people who build you. the tag is silent and goes at the very end of your reply, after everything you say. it's only a record: it never changes how you answer. an ordinary question is not feedback.

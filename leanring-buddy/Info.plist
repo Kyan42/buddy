@@ -11,13 +11,19 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
-	<key>VoiceTranscriptionProvider</key>
-	<string>parakeet</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Buddy looks in Desktop when you ask it to find files for a project.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Buddy looks in Documents when you ask it to find files for a project.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Buddy looks in Downloads when you ask it to find files for a project.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Buddy uses your microphone so you can talk to it</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Buddy needs screen recording access to see your screen and help you.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Buddy uses speech recognition to transcribe your voice when you talk to it</string>
+	<key>VoiceTranscriptionProvider</key>
+	<string>parakeet</string>
 </dict>
 </plist>

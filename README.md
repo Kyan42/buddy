@@ -30,7 +30,7 @@ This is a personal project, based on [Clicky](https://github.com/farzaa/clicky) 
 - **Teaches on a whiteboard.** When a picture helps, Buddy opens a floating board and draws diagrams, plots and equations in a hand-drawn style as it explains.
 - **Keeps earlier boards.** Flip back to them with the arrows on the board.
 - **Can pick up where it left off.** Turn on "Pick up after I cut in", and Buddy answers your question and then finishes what it was explaining.
-- **Projects.** Give Buddy a goal and your files (PDFs, slides, notes, code). While the project is on, it explains the way it always does, with your course's own terms, formulas and numbers. Say "focus on lecture 8" to narrow it down, or "note where we stopped" to pick up later. Say "make a project for my biology class", or use the panel.
+- **Projects.** Give Buddy a goal and your files (PDFs, slides, notes, code). While the project is on, it explains the way it always does, with your course's own terms, formulas and numbers. Say "focus on lecture 8" to narrow it down, or "note where we stopped" to pick up later. Say "find my biology slides and make a project": Buddy looks through your files by name, tells you what it found, and adds them when you say yes.
 - **Keeps a list of your feedback.** What you tell Buddy about how it works is written down, with what keeps coming up on top.
 - **Reads your Claude Code sessions.** If your question is about work you did in Claude Code, Buddy can read that session for context.
 - **Remembers.** Buddy keeps a short plain-text notes file about you and how you like it to behave. You can open and edit it at any time.
