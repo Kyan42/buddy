@@ -1131,6 +1131,7 @@ final class CompanionManager: ObservableObject {
             currentAudioPowerLevel = 0
             if voiceState == .listening { voiceState = .idle }
             localTelemetry.recordEvent("conversation_mode_changed", fields: ["isOn": false])
+            checkThatMicrophoneIsOff()
             NSSound(named: "Bottle")?.play()
             scheduleTransientHideIfNeeded()
             return
@@ -1146,6 +1147,17 @@ final class CompanionManager: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.tellConversationListenerWhatBuddyIsDoing()
             }
+        }
+    }
+
+    /// The microphone must never stay on by accident. Looks a moment after
+    /// hands-free was turned off, and writes it down if macOS still sees Buddy
+    /// using one while nothing is being recorded.
+    private func checkThatMicrophoneIsOff() {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !isConversationModeOn, !buddyDictationManager.isDictationInProgress else { return }
+            localTelemetry.recordEvent("microphone_checked", fields: ["isStillOn": ClickyAudioHardware.isThisAppUsingMicrophone])
         }
     }
 

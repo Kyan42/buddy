@@ -263,7 +263,10 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     }
 
     private let transcriptionProvider: any BuddyTranscriptionProvider
-    private let audioEngine = AVAudioEngine()
+    /// A new one for every recording. An engine remembers the audio setup it was
+    /// made in, and after hands-free or a change of headphones it could record
+    /// nothing at all.
+    private var audioEngine = AVAudioEngine()
     private var activeTranscriptionSession: (any BuddyStreamingTranscriptionSession)?
     private var activeStartSource: BuddyDictationStartSource?
     private var draftCallbacks: BuddyDictationDraftCallbacks?
@@ -462,6 +465,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             }
             isPreparingToRecord = false
             print("🎙️ BuddyDictationManager: recognition session started")
+        } catch is CancellationError {
+            resetSessionState()
         } catch {
             isPreparingToRecord = false
             lastErrorMessage = userFacingErrorMessage(
@@ -546,6 +551,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         self.activeTranscriptionSession = activeTranscriptionSession
         print("🎙️ BuddyDictationManager: provider ready, starting audio engine")
 
+        // The keys may have been let go while the provider was starting. Don't
+        // open the microphone for a recording nobody is making any more.
+        guard !Task.isCancelled, activeStartSource != nil, !isFinalizingTranscript else {
+            activeTranscriptionSession.cancel()
+            self.activeTranscriptionSession = nil
+            throw CancellationError()
+        }
+
+        audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
@@ -627,6 +641,9 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     }
 
     private func resetSessionState() {
+        // Left running after a quick tap, this would end the next recording early.
+        finalizeFallbackWorkItem?.cancel()
+        finalizeFallbackWorkItem = nil
         pendingStartRequestIdentifier = UUID()
         activeTranscriptionSession = nil
         draftCallbacks = nil

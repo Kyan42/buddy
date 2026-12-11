@@ -68,6 +68,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     private var transcriptHeldBack: String?
     private var hasLongPausePassed = false
     private var lastLoudnessReportDate = Date.distantPast
+    private var heard = HeardSummary()
 
     /// The microphone belongs to this queue. Opening one with voice processing
     /// takes about a second, and on the main thread that froze the cursor.
@@ -112,6 +113,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
         microphoneQueue.async {
             self.isMicrophoneWanted = true
             self.numberOfRestartsInARow = 0
+            self.stateQueue.async { self.heard = HeardSummary() }
             do {
                 try self.startAudioEngine()
             } catch {
@@ -148,6 +150,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     // MARK: - Microphone (microphoneQueue)
 
     private func closeMicrophone() {
+        if isMicrophoneWanted { stateQueue.async { self.logWhatWasHeard() } }
         isMicrophoneWanted = false
         healthCheckTimer?.cancel()
         healthCheckTimer = nil
@@ -178,9 +181,9 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     private func startAudioEngine() throws {
         stopAudioEngine()
         do {
-            try startAudioEngine(withVoiceProcessing: !voiceProcessingFailedBefore)
+            try startAudioEngine(withVoiceProcessing: shouldUseVoiceProcessing)
         } catch {
-            guard !voiceProcessingFailedBefore else { throw error }
+            guard shouldUseVoiceProcessing else { throw error }
             // Voice processing doesn't work with every input and output device.
             // Without it, the word check alone tells Buddy's voice apart.
             voiceProcessingFailedBefore = true
@@ -188,8 +191,16 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
             try startAudioEngine(withVoiceProcessing: false)
         }
         ClickyLocalTelemetry.shared.recordEvent("conversation_microphone_started", fields: [
-            "voiceProcessing": isUsingVoiceProcessing,
+            "voiceProcessing": isUsingVoiceProcessing, "headphones": ClickyAudioHardware.isSoundGoingToHeadphones,
         ])
+    }
+
+    /// Voice processing takes Buddy's own voice out of the microphone. With
+    /// headphones there is nothing to take out, and with the Mac's microphone and
+    /// AirPods it took out the user's voice too. Then the microphone is opened
+    /// plainly, exactly as hold-to-talk does.
+    private var shouldUseVoiceProcessing: Bool {
+        return !voiceProcessingFailedBefore && !ClickyAudioHardware.isSoundGoingToHeadphones
     }
 
     private func startAudioEngine(withVoiceProcessing useVoiceProcessing: Bool) throws {
@@ -255,8 +266,13 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
             NotificationCenter.default.removeObserver(engineConfigurationObserver)
         }
         engineConfigurationObserver = nil
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
+        guard let engineToClose = audioEngine else { return }
+        engineToClose.inputNode.removeTap(onBus: 0)
+        engineToClose.stop()
+        // Until this is off, macOS can keep the microphone open.
+        if isUsingVoiceProcessing { try? engineToClose.inputNode.setVoiceProcessingEnabled(false) }
+        isUsingVoiceProcessing = false
+        engineToClose.reset()
         audioEngine = nil
     }
 
@@ -306,7 +322,12 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
         let (secondsSinceAudio, secondsSinceSound) = audioArrivalLock.withLock {
             (Date().timeIntervalSince(lastAudioDate), Date().timeIntervalSince(lastNonZeroAudioDate))
         }
-        if secondsSinceAudio > 3 {
+        if isUsingVoiceProcessing && ClickyAudioHardware.isSoundGoingToHeadphones {
+            // Headphones were put on in the meantime.
+            restartAudioEngine(reason: "headphones connected")
+        } else if !isUsingVoiceProcessing && shouldUseVoiceProcessing {
+            restartAudioEngine(reason: "headphones disconnected")
+        } else if secondsSinceAudio > 3 {
             restartAudioEngine(reason: "no audio from the microphone")
         } else if secondsSinceSound > 4 && isUsingVoiceProcessing {
             // A real microphone always has some noise. Nothing but zeros means
@@ -339,6 +360,28 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
 
     // MARK: - Turns (stateQueue)
 
+    /// Numbers for the log, so that "it didn't hear me" can be looked into: was
+    /// there sound, did it look like speech, were there words in it?
+    private struct HeardSummary {
+        var loudness: [Float] = []
+        var timesSpeechStarted = 0
+        var transcriptsWithoutWords = 0
+        var transcriptsWithWords = 0
+    }
+
+    private func logWhatWasHeard() {
+        let sortedLoudness = heard.loudness.sorted()
+        guard let quietest = sortedLoudness.first, let loudest = sortedLoudness.last else {
+            ClickyLocalTelemetry.shared.recordEvent("conversation_heard", fields: ["sound": "none"])
+            return
+        }
+        ClickyLocalTelemetry.shared.recordEvent("conversation_heard", fields: [
+            "quietest": Double(quietest), "typical": Double(sortedLoudness[sortedLoudness.count / 2]), "loudest": Double(loudest),
+            "timesSpeechStarted": heard.timesSpeechStarted,
+            "transcriptsWithWords": heard.transcriptsWithWords, "transcriptsWithoutWords": heard.transcriptsWithoutWords,
+        ])
+    }
+
     /// Feeds audio in. Only the microphone calls this in the app; tests call it
     /// with recorded speech.
     func handleAudio(_ pcm16Audio: Data) {
@@ -348,6 +391,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
         if Date().timeIntervalSince(lastLoudnessReportDate) > 0.05 {
             lastLoudnessReportDate = Date()
             let loudness = turnDetector.latestLoudness
+            if heard.loudness.count < 20_000 { heard.loudness.append(loudness) }
             DispatchQueue.main.async { self.onLoudnessChanged?(loudness) }
         }
     }
@@ -355,6 +399,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
     private func handleTurnEvent(_ event: ClickyConversationTurnEvent) {
         switch event {
         case .speechStarted:
+            heard.timesSpeechStarted += 1
             turnNumber += 1
             pauseNumber += 1
             transcriptHeldBack = nil
@@ -453,6 +498,7 @@ nonisolated final class ClickyConversationListener: @unchecked Sendable {
 
     private func finishTurn(transcript: String) {
         let transcriptFromUser = wordsFromUser(in: transcript)
+        if transcriptFromUser == nil { heard.transcriptsWithoutWords += 1 } else { heard.transcriptsWithWords += 1 }
         let wasAlreadyInterrupting = hasReportedInterruption
         forgetCurrentTurn()
         DispatchQueue.main.async {
