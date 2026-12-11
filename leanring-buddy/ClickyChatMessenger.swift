@@ -10,7 +10,10 @@
 //    - Claude: Claude Code chats (terminal, and the Code tab of the Claude app),
 //      with `claude --resume`.
 //    - ChatGPT: the chats the ChatGPT app saves in ~/.codex, with the `codex`
-//      tool inside that app, signed in as the user.
+//      tool inside that app, signed in as the user. A chat that is open in the
+//      app belongs to the app, so then the message is put in the app's own queue
+//      for that chat (`codex queue`), the app answers it there, and the answer is
+//      read from the chat's file.
 //  Ordinary claude.ai and chatgpt.com chats live only on those websites and have
 //  no such way in.
 //
@@ -63,6 +66,8 @@ nonisolated final class ClickyChatMessenger: @unchecked Sendable {
     private let codexFolder: URL
     private let lock = NSLock()
     private var runningProcesses: [UUID: Process] = [:]
+    /// Messages the ChatGPT app is working on, which have no process here.
+    private var messagesWaitedFor: Set<UUID> = []
     private var claudeChatsByPath: [String: (modifiedAt: Date, chat: ClickyOtherChat?)] = [:]
 
     init(homeFolder: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -224,17 +229,61 @@ nonisolated final class ClickyChatMessenger: @unchecked Sendable {
                 Self.codexToolPath, ["exec", "resume", "--skip-git-repo-check", "--output-last-message", answerFile.path, chat.id, "-"],
                 environment: environment, folder: folder, input: message
             )
+            if result.error.contains("already has an active writer") || result.output.contains("already has an active writer") {
+                return await sendThroughOpenApp(message, to: chat, environment: environment, folder: folder, answer: { answer($0, succeeded: $1) })
+            }
             let answerText = (try? String(contentsOf: answerFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return answerText.isEmpty ? answer(Self.shortReason(result), succeeded: false) : answer(answerText, succeeded: result.status == 0)
         }
     }
 
+    /// The chat is open in the ChatGPT app: give the app the message and wait for
+    /// it to write the answer in the chat.
+    private func sendThroughOpenApp(
+        _ message: String, to chat: ClickyOtherChat, environment: [String: String], folder: String,
+        answer: (_ text: String, _ succeeded: Bool) -> ClickyChatAnswer
+    ) async -> ClickyChatAnswer {
+        guard let chatFile = try? FileHandle(forReadingFrom: chat.fileURL), (try? chatFile.seekToEnd()) != nil else {
+            return answer("its file couldn't be read.", false)
+        }
+        defer { try? chatFile.close() }
+        // One argument with "=", so a message that starts with a dash isn't an option.
+        let queueing = await run(
+            Self.codexToolPath, ["queue", "--thread", chat.id, "--message=\(message)"], environment: environment, folder: folder, input: ""
+        )
+        guard queueing.status == 0 else { return answer(Self.shortReason(queueing), false) }
+
+        let waitID = UUID()
+        _ = lock.withLock { messagesWaitedFor.insert(waitID) }
+        defer { _ = lock.withLock { messagesWaitedFor.remove(waitID) } }
+        var reader = ClickyChatGPTAnswerReader(message: message)
+        let startDate = Date()
+        while Date().timeIntervalSince(startDate) < Self.maximumSecondsPerMessage {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if let newData = try? chatFile.readToEnd(), let outcome = reader.read(newData) {
+                switch outcome {
+                case .answered(let text): return answer(text, true)
+                case .stopped: return answer("it was stopped in the chatgpt app.", false)
+                }
+            }
+            guard lock.withLock({ messagesWaitedFor.contains(waitID) }) else {
+                return answer("you stopped waiting for it. the chat may still be working: they can stop it in the chatgpt app.", false)
+            }
+        }
+        return answer(
+            reader.hasSeenMessage ? "it's still working after half an hour. the answer will be in the chat." : "the message is in the chat's queue, but the chatgpt app hasn't started on it.", false
+        )
+    }
+
     /// Stops everything that is still working. Returns how many there were.
     @discardableResult
     func stopAll() -> Int {
-        let processes = lock.withLock { Array(runningProcesses.values) }
+        let (processes, numberWaitedFor) = lock.withLock { () -> ([Process], Int) in
+            defer { messagesWaitedFor.removeAll() }
+            return (Array(runningProcesses.values), messagesWaitedFor.count)
+        }
         processes.forEach { $0.terminate() }
-        return processes.count
+        return processes.count + numberWaitedFor
     }
 
     private static func shortReason(_ result: (output: String, error: String, status: Int32)) -> String {
@@ -279,5 +328,48 @@ nonisolated final class ClickyChatMessenger: @unchecked Sendable {
                 continuation.resume(returning: (String(decoding: outputData, as: UTF8.self), String(decoding: errorData, as: UTF8.self), process.terminationStatus))
             }
         }
+    }
+}
+
+/// Follows a ChatGPT chat's file while the app works, and picks out the answer to
+/// one message. The chat may first finish something else, or get other messages.
+nonisolated struct ClickyChatGPTAnswerReader {
+    enum Outcome: Equatable { case answered(String), stopped }
+
+    private let message: String
+    private var unfinishedLine = Data()
+    private var currentTurnID: String?
+    private var turnIDOfMessage: String?
+    var hasSeenMessage: Bool { turnIDOfMessage != nil }
+
+    init(message: String) {
+        self.message = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Feed what was added to the file. Returns the outcome once there is one.
+    mutating func read(_ newData: Data) -> Outcome? {
+        unfinishedLine.append(newData)
+        while let newlineIndex = unfinishedLine.firstIndex(of: UInt8(ascii: "\n")) {
+            let line = Data(unfinishedLine[..<newlineIndex])
+            unfinishedLine = Data(unfinishedLine[(newlineIndex + 1)...])
+            guard let entry = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                  let payload = entry["payload"] as? [String: Any], let type = payload["type"] as? String else { continue }
+            switch type {
+            case "task_started":
+                currentTurnID = payload["turn_id"] as? String
+            case "message" where payload["role"] as? String == "user":
+                let texts = (payload["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
+                if turnIDOfMessage == nil, texts.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == message }) {
+                    turnIDOfMessage = currentTurnID
+                }
+            case "task_complete" where turnIDOfMessage != nil && payload["turn_id"] as? String == turnIDOfMessage:
+                return .answered(payload["last_agent_message"] as? String ?? "it finished without saying anything.")
+            case "turn_aborted" where turnIDOfMessage != nil && (payload["turn_id"] as? String ?? turnIDOfMessage) == turnIDOfMessage:
+                return .stopped
+            default:
+                break
+            }
+        }
+        return nil
     }
 }

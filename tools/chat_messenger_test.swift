@@ -24,6 +24,13 @@ check(found("canvas", .chatgpt) == "Connect Canvas for school updates (2)", "the
 check(found("old packed") == "Old packed chat", "chats the app has compressed")
 check(found("resume edits") == "Resume edits" && found("first name") == "none" && found("biology") == "none" && found("my chat") == "none", "renamed, unknown and empty names")
 if case .found(let chat) = messenger.find("live nation", in: .claude) { check(chat.permissionMode == "auto" && chat.folderPath == "/tmp/show" && chat.id == id(1), "its folder and its own permission setting") } else { check(false, "live nation") }
+func line(_ payload: String) -> String { "{\"type\":\"x\",\"payload\":\(payload)}\n" }
+func turn(_ id: String, _ says: String, _ ends: String) -> String { line("{\"type\":\"task_started\",\"turn_id\":\"\(id)\"}") + line("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"\(says)\"}]}") + line(ends) }
+let chatText = line("{\"type\":\"task_complete\",\"turn_id\":\"t0\",\"last_agent_message\":\"older\"}") + turn("t1", "something else", "{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"not this\"}") + turn("t2", "which concerts?", "{\"type\":\"task_complete\",\"turn_id\":\"t2\",\"last_agent_message\":\"caf\u{e9} show\"}")
+var outcomes: Set<String> = []
+for size in [1, 7, 64, 5000] { var reader = ClickyChatGPTAnswerReader(message: " which concerts? "); let bytes = Data(chatText.utf8); var outcome: ClickyChatGPTAnswerReader.Outcome?; for start in stride(from: 0, to: bytes.count, by: size) where outcome == nil { outcome = reader.read(bytes[start..<min(start + size, bytes.count)]) }; outcomes.insert("\(outcome.map { "\($0)" } ?? "nothing")") }
+check(outcomes == ["answered(\"caf\u{e9} show\")"], "finds the answer to this message among others, in pieces of any size: \(outcomes)")
+var stoppedReader = ClickyChatGPTAnswerReader(message: "hi"); check(stoppedReader.read(Data(turn("t1", "hi", "{\"type\":\"turn_aborted\",\"turn_id\":\"t1\"}").utf8)) == .stopped, "stopped in the app")
 try? FileManager.default.removeItem(at: home)
 let real = ClickyChatMessenger()
 for name in CommandLine.arguments.dropFirst() { let start = Date(); print("\n\"\(name)\":"); switch real.find(name, in: nil) { case .found(let c): print("  \(c.appName): \(c.title) | \(c.permissionMode ?? "-") | folder \(c.folderPath ?? "-")"); case .several(let c): c.forEach { print("  one of \($0.appName): \($0.title)") }; case .onlyElsewhere(let t): print("  not saved here: \(t)"); case .none: print("  none") }; print("  \(Int(Date().timeIntervalSince(start) * 1000)) ms") }

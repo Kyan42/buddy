@@ -325,20 +325,28 @@ final class CompanionManager: ObservableObject {
         case .none:
             return "(nothing was sent: no chat called \"\(name)\" in claude code or the chatgpt app on this mac. ordinary chats on the claude and chatgpt websites can't be reached.)"
         }
-        guard !chatsWorkingNow.contains(where: { $0.id == chat.id }), Date().timeIntervalSince(chat.lastActiveAt) > 10 else {
+        // The ChatGPT app puts a message for a busy chat in line by itself.
+        let isBusyInItsApp = chat.app == .claude && Date().timeIntervalSince(chat.lastActiveAt) < 10
+        guard !chatsWorkingNow.contains(where: { $0.id == chat.id }), !isBusyInItsApp else {
             return "(nothing was sent: \"\(chat.title)\" is working on something right now. try again when it's done.)"
         }
         let claudePath = ClaudeCLIVoiceSession.defaultClaudeExecutablePath
-        let claudeEnvironment: [String: String]
+        var claudeEnvironment: [String: String]
         do {
             claudeEnvironment = try ClaudeCLIVoiceSession.makeCleanEnvironmentForClaudeCLI(claudeExecutablePath: claudePath)
+            // The user's own chats answer on their Claude plan, like when they type
+            // in them; the API key is for Buddy itself. Their connectors stay out:
+            // dozens of tool descriptions with every message use up the plan's limit.
+            claudeEnvironment["ANTHROPIC_API_KEY"] = nil
+            claudeEnvironment["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         } catch {
             return "(nothing was sent: the claude connection isn't working. they can check it in buddy settings.)"
         }
         chatsWorkingNow.append(chat)
         localTelemetry.recordEvent("chat_message_sent", fields: ["chat": chat.title, "app": chat.app.rawValue, "message": message])
+        let environmentForClaude = claudeEnvironment
         Task { @MainActor in
-            let answer = await chatMessenger.send(message, to: chat, claudePath: claudePath, claudeEnvironment: claudeEnvironment)
+            let answer = await chatMessenger.send(message, to: chat, claudePath: claudePath, claudeEnvironment: environmentForClaude)
             chatsWorkingNow.removeAll { $0.id == chat.id }
             var fields: [String: Any] = ["chat": chat.title, "app": chat.app.rawValue, "succeeded": answer.succeeded, "seconds": answer.seconds, "answer": answer.text]
             if let costInDollars = answer.costInDollars { fields["costInDollars"] = costInDollars }
