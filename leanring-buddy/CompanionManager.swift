@@ -287,7 +287,7 @@ final class CompanionManager: ObservableObject {
                 model: selectedModel, effort: selectedEffortLevel, pace: selectedSpeechPace.rawValue
             ))
             recordInteractionEvent("feedback_logged", interactionID: interactionID, fields: ["rawTag": appRequest.rawTagText])
-        case "read_file", "search_files", "add_open_file":
+        case "read_file", "search_files", "add_open_file", "focus_files", "read_project_notes":
             handleProjectFileRequest(appRequest, interactionID: interactionID)
         default:
             handleProjectChangeRequest(appRequest, interactionID: interactionID)
@@ -444,9 +444,23 @@ final class CompanionManager: ObservableObject {
             if let claudeVoiceSession { projectNoteKnownToClaude = (ObjectIdentifier(claudeVoiceSession), projectNote) }
             return ClickyProjectExcerpt(text: "(added \"\(fileOpenOnScreen.lastPathComponent)\" to \"\(activeProject.name)\". the project now:)\n" + projectNote)
         }
+        if appRequest.tagName == "read_project_notes" { return ClickyProjectFiles.notesExcerpt(of: activeProject) }
         await projectFilesLoadingTask?.value
         guard let loadedFiles = readyFilesOfActiveProject else {
             return ClickyProjectExcerpt(text: "(the project's files couldn't be read just now.)")
+        }
+        if appRequest.tagName == "focus_files" {
+            guard mayChangeProject else { return ClickyProjectExcerpt(text: "(the focus was not changed.)") }
+            let wantedIDs = (appRequest.attributes["ids"] ?? "").lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            let wantedPaths = loadedFiles.files.filter { wantedIDs.contains($0.id) }.map { $0.path }
+            guard wantedIDs == ["all"] || !wantedPaths.isEmpty else {
+                return ClickyProjectExcerpt(text: "(the focus was not changed: there are no files with those ids in this project.)")
+            }
+            projectStore.updateProject(id: activeProject.id) { $0.focusedPaths = wantedIDs == ["all"] ? nil : wantedPaths }
+            let projectNote = await projectNoteForClaude() ?? ""
+            if let claudeVoiceSession { projectNoteKnownToClaude = (ObjectIdentifier(claudeVoiceSession), projectNote) }
+            return ClickyProjectExcerpt(text: "(the focus is changed. the project now:)\n" + projectNote)
         }
         if appRequest.tagName == "search_files" {
             return ClickyProjectFiles.search(appRequest.attributes["query"] ?? "", in: loadedFiles)
@@ -1187,14 +1201,24 @@ final class CompanionManager: ObservableObject {
     """
 
     /// Goes with the project's details, so it only plays a part while one is on.
+    /// Deliberately about what is true in their course and not about how to
+    /// explain: see docs/explaining-changes.md.
     private static let activeProjectInstructionsForClaude = """
-    (how to work with the project: everything you do should move them toward its goal. teach from their own material: use their lecturer's words, examples and notation, say which slide or page something is on, and connect it to what you covered before. when what they ask isn't about the project, just answer.
-    if the text you were given doesn't have what you need, get it: say a quick word so they know you're looking, write one of these tags, and stop there. what you asked for arrives as the next message and you answer then.
-    <read_file id="f12ab34" pages="3-5"/>       those pages, with pictures of the first few. good when a figure matters or they name a page
+    (how to use the project: it's background for you, not a script. explain exactly the way you normally would, with your own pictures and examples, as short or as full as the question deserves. what the files tell you is what their course covers: its terms, definitions, formulas, numbers and conventions, and how deep it goes. get those right by checking the files, and when the course does something differently from what you'd say on your own, go with the course.
+    - don't read slides out or name a page for every point. mention one only when it would help them to look at it.
+    - don't assume they already know something because it's in the files or came up before. explain what the answer needs.
+    - what's in focus is what they're studying now, so take a question to be about that. bring in another file when they ask for it or the answer needs it, and say which one it's from.
+    - when a question about the course goes beyond the files, still answer it, and say in a few words that this part isn't in their slides. if a slide looks wrong or two of them disagree, say so.
+    - when they want a whole lecture explained, take it in order, one or two ideas at a time, and stop there so they can say go on.
+    - when what they ask has nothing to do with the project, forget the project and just answer.
+
+    tags for when you need them. for the first five, say a quick word so they know you're on it, write the tag, and stop there. what you asked for arrives as the next message and you answer then. never mention tags or ids out loud.
+    <focus_files ids="f12ab34, f56cd78"/>        when they say which files to focus on. ids="all" goes back to everything
+    <read_file id="f12ab34" pages="3-5"/>       those pages, with pictures of the first few. for when a figure or table matters, or the text you have is only an outline
     <search_files query="base case stack"/>      the best matching pages from all the files
     <add_open_file/>                             adds the document in their front window to the project. only when they ask you to add it
-    <project_note text="one line"/>              silent. when you two finish something, or they tell you what's next: what was covered, what clicked, what's still shaky, where to start next time. not for every answer.
-    never mention tags or ids out loud.)
+    <read_project_notes/>                        where they stopped. only when they ask to pick up from last time
+    <project_note text="one line"/>              writes down where they stopped. only when they ask you to note it. this one is silent)
     """
 
     // MARK: - Companion Prompt

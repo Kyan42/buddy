@@ -176,6 +176,7 @@ private struct ClickyProjectDetailView: View {
                 }
 
                 filesSection
+                focusSection
                 notesSection
 
                 Button("Delete project", role: .destructive) { isAskingToDelete = true }
@@ -266,11 +267,59 @@ private struct ClickyProjectDetailView: View {
         projectStore.addPaths(openPanel.urls.map { $0.path }, toProject: project.id)
     }
 
+    /// Which files are being studied now. Only worth showing when there is a choice.
+    @ViewBuilder
+    private var focusSection: some View {
+        if let files = loadedFiles?.files, files.count > 1 {
+            let focusedPaths = Set(project.focusedPaths ?? []).intersection(files.map { $0.path })
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    heading("Focus on")
+                    Spacer()
+                    if !focusedPaths.isEmpty {
+                        Button("Use all files") { projectStore.updateProject(id: project.id) { $0.focusedPaths = nil } }
+                            .controlSize(.small)
+                    }
+                }
+                Text(focusedPaths.isEmpty
+                    ? "Buddy uses all files equally. Tick the ones you're studying now, or say \"focus on lecture 8\"."
+                    : "Buddy takes your questions to be about the ticked files, and can still look in the others.")
+                    .font(.system(size: 13))
+                    .foregroundColor(DS.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(files, id: \.path) { file in
+                        Toggle(isOn: Binding(
+                            get: { focusedPaths.contains(file.path) },
+                            set: { isInFocus in
+                                var newFocusedPaths = focusedPaths
+                                if isInFocus { newFocusedPaths.insert(file.path) } else { newFocusedPaths.remove(file.path) }
+                                projectStore.updateProject(id: project.id) { changedProject in
+                                    changedProject.focusedPaths = newFocusedPaths.isEmpty ? nil : files.map { $0.path }.filter { newFocusedPaths.contains($0) }
+                                }
+                            }
+                        )) {
+                            Text(file.name)
+                                .font(.system(size: 13))
+                                .foregroundColor(DS.Colors.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(DS.Colors.surface2))
+            }
+        }
+    }
+
     private var notesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             heading("Where you left off")
             if project.notes.isEmpty {
-                Text("Buddy adds a line here when the two of you get through something.")
+                Text("Say \"note where we stopped\" and Buddy adds a line here. Buddy only looks at these when you ask to pick up from last time.")
                     .font(.system(size: 13))
                     .foregroundColor(DS.Colors.textSecondary)
             }

@@ -33,7 +33,7 @@ let recursion = write("course/recursion notes.md", "# Recursion\nA base case sto
 _ = write("course/sorting.txt", "Merge sort splits the list in halves and merges them back.\n"); _ = write("course/Triangle.java", "class Triangle { int area(int n) { return n == 1 ? 1 : area(n - 1) + n; } }")
 _ = write("course/node_modules/junk.js", "junk"); _ = write("course/.hidden.txt", "hidden"); _ = write("course/key.pem", "secret")
 let outside = write("outside.txt", "outside the folder"); try! FileManager.default.createSymbolicLink(atPath: folder.path + "/course/link.txt", withDestinationPath: outside)
-_ = write("course/big.txt", (0..<2000).map { "line \($0) about nothing much at all" }.joined(separator: "\n"))
+_ = write("course/big.txt", (0..<4000).map { "line \($0) about nothing much at all" }.joined(separator: "\n"))
 let pdfPath = folder.appendingPathComponent("course/Slides [1].pdf")
 let document = PDFDocument()
 for (index, words) in ["Welcome to week seven", "Triangle numbers: 1, 3, 6, 10", "Outline of the Triangle class"].enumerated() {
@@ -63,6 +63,11 @@ Task.detached {
     let project = ClickyProject(id: "p1", name: "Java", goal: "learn", paths: [], notes: [], createdAt: Date())
     let note = ClickyProjectFiles.contextNote(project: project, loadedFiles: loaded, otherProjects: [])
     let small = await files.load(paths: [recursion])
+    func noteWithFocus(_ paths: [String]?) -> String { var focused = project; focused.focusedPaths = paths; return ClickyProjectFiles.contextNote(project: focused, loadedFiles: loaded, otherProjects: []) }
+    let focusedNote = noteWithFocus([file("recursion notes.md").path]), goneNote = noteWithFocus(["/nowhere/gone.pdf"])
+    var projectWithNotes = project; projectWithNotes.notes = [ClickyProjectNote(date: Date(), text: "covered recursion")]
+    let noteWithNotes = ClickyProjectFiles.contextNote(project: projectWithNotes, loadedFiles: loaded, otherProjects: [])
+    let savedBeforeFocusExisted = #"{"id":"p1","name":"Old","goal":"","paths":[],"notes":[],"createdAt":0}"#
     let smallNote = ClickyProjectFiles.contextNote(project: project, loadedFiles: small, otherProjects: [])
     await MainActor.run {
         check(slides.pages.count == 3 && slides.pages[1].contains("Triangle numbers"), "PDF pages")
@@ -74,6 +79,10 @@ Task.detached {
         check(ClickyProjectFiles.search("triangel outline clas", in: loaded).text.contains("page 3") && ClickyProjectFiles.search("overflow", in: loaded).text.contains("recursion notes"), "search copes with letters a PDF lost")
         check(none.text.contains("nothing in the project's files"), "search can find nothing")
         check(note.contains("outline") && note.count < 12_000 && note.contains("2: Triangle numbers"), "a large project is outlined (\(note.count) characters)")
+        check(focusedNote.contains("in focus now: \"recursion notes.md\"") && focusedNote.contains("Without one the stack overflows") && focusedNote.contains("not in focus") && focusedNote.contains("2: Triangle numbers"), "focus gives those files whole and outlines the rest")
+        check(goneNote == note, "a focus on files that are gone means all of them")
+        check(!noteWithNotes.contains("covered recursion") && ClickyProjectFiles.notesExcerpt(of: projectWithNotes).text.contains("covered recursion"), "notes are only given when asked for")
+        check((try? JSONDecoder().decode(ClickyProject.self, from: Data(savedBeforeFocusExisted.utf8)))?.focusedPaths == nil && (try? JSONDecoder().decode(ClickyProject.self, from: Data(savedBeforeFocusExisted.utf8))) != nil, "projects saved earlier still open")
         check(smallNote.contains("Without one the stack overflows"), "a small project is given whole")
         check(ClickyProjectFiles.pageNumbers(from: "3-5, 8,4,99", numberOfPages: 10) == [3, 4, 5, 8] && ClickyProjectFiles.pageNumbers(from: "x", numberOfPages: 3).isEmpty, "page numbers")
     }

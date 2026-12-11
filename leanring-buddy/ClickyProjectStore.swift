@@ -28,7 +28,10 @@ nonisolated struct ClickyProject: Codable, Equatable, Sendable, Identifiable {
     var goal: String
     /// Files and folders, as absolute paths.
     var paths: [String] = []
-    /// Where the two of them got to, oldest first.
+    /// The files being studied now, as absolute paths. Nil or empty: all of them.
+    var focusedPaths: [String]?
+    /// Where the two of them got to, oldest first. Only what the user asked to
+    /// have written down, and only shown to Claude when they want to go back to it.
     var notes: [ClickyProjectNote] = []
     var createdAt: Date
 }
