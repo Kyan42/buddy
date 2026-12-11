@@ -72,6 +72,10 @@ private struct ClickyProjectsView: View {
         }
         .background(DS.Colors.background)
         .frame(minWidth: 640, minHeight: 420)
+        .onReceive(projectStore.$projectIDToShowInWindow) { projectIDToShow in
+            guard let projectIDToShow else { return }
+            selectedProjectID = projectIDToShow
+        }
     }
 
     private func createProject() {
@@ -127,6 +131,7 @@ private struct ClickyProjectDetailView: View {
     @State private var loadedFiles: ClickyLoadedProjectFiles?
     @State private var isAskingToDelete = false
     @State private var isDropTarget = false
+    @FocusState private var isNamingProject: Bool
 
     init(companionManager: CompanionManager, projectStore: ClickyProjectStore, project: ClickyProject) {
         self.companionManager = companionManager
@@ -148,6 +153,7 @@ private struct ClickyProjectDetailView: View {
                 HStack(spacing: 12) {
                     TextField("Name", text: $nameBeingEdited)
                         .textFieldStyle(.plain)
+                        .focused($isNamingProject)
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(DS.Colors.textPrimary)
                         .onChange(of: nameBeingEdited) { _, newName in
@@ -188,6 +194,8 @@ private struct ClickyProjectDetailView: View {
             }
             .padding(24)
         }
+        // A project without a name yet: its text is selected, so typing names it.
+        .onAppear { DispatchQueue.main.async { isNamingProject = project.name == ClickyProjectStore.nameOfUnnamedProject } }
         // Buddy can change these too, while the window is open.
         .onChange(of: project.name) { _, newName in if newName != nameBeingEdited { nameBeingEdited = newName } }
         .onChange(of: project.goal) { _, newGoal in if newGoal != goalBeingEdited { goalBeingEdited = newGoal } }

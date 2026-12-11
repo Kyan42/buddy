@@ -897,8 +897,8 @@ struct CompanionPanelView: View {
 
 }
 
-/// Projects on or off, and which one. Its own view, because it follows the
-/// project store.
+/// Projects on or off, which one, and a pencil to edit it. Its own view, because
+/// it follows the project store.
 private struct ClickyProjectPickerRow: View {
     let companionManager: CompanionManager
     @ObservedObject var projectStore: ClickyProjectStore
@@ -912,9 +912,7 @@ private struct ClickyProjectPickerRow: View {
 
                 Spacer()
 
-                if projectStore.projects.isEmpty {
-                    smallTextButton("Make one")
-                } else {
+                if !projectStore.projects.isEmpty {
                     Toggle("Project", isOn: Binding(
                         get: { projectStore.activeProjectID != nil },
                         set: { projectStore.setProjectsOn($0) }
@@ -926,47 +924,79 @@ private struct ClickyProjectPickerRow: View {
                 }
             }
 
-            if !projectStore.projects.isEmpty {
-                // Shown while projects are off too: picking one turns it on.
-                VStack(spacing: 4) {
-                    ForEach(projectStore.projects) { project in projectButton(project) }
+            if let project = projectStore.activeOrLastUsedProject {
+                HStack(spacing: 0) {
+                    projectMenu(showing: project)
+                    editButton(for: project)
                 }
-                smallTextButton("Edit projects")
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.1)))
+            } else {
+                Button { companionManager.addProject() } label: {
+                    Label("Add project", systemImage: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(DS.Colors.textPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.1)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointerCursor()
             }
         }
         .padding(.vertical, 6)
     }
 
-    private func projectButton(_ project: ClickyProject) -> some View {
-        let isInUse = project.id == projectStore.activeProjectID
-        return Button {
-            projectStore.setActiveProject(id: project.id)
+    /// The project's name; clicking it lists all of them and "Add project".
+    private func projectMenu(showing project: ClickyProject) -> some View {
+        let isOn = projectStore.activeProjectID != nil
+        return Menu {
+            Picker("Project", selection: Binding(
+                get: { projectStore.activeProjectID },
+                set: { projectStore.setActiveProject(id: $0) }
+            )) {
+                ForEach(projectStore.projects) { project in
+                    Text(project.name).tag(String?.some(project.id))
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Divider()
+            Button { companionManager.addProject() } label: { Label("Add project", systemImage: "plus") }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: isInUse ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(isInUse ? DS.Colors.success : DS.Colors.textTertiary)
                 Text(project.name)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(isInUse ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+                    .foregroundColor(isOn ? DS.Colors.textPrimary : DS.Colors.textTertiary)
                     .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(DS.Colors.textSecondary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(isInUse ? 0.12 : 0.04)))
+            .padding(.leading, 10)
+            .padding(.vertical, 8)
             .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .pointerCursor()
+        .accessibilityLabel("Project: \(project.name)")
+    }
+
+    private func editButton(for project: ClickyProject) -> some View {
+        Button { companionManager.openProjectsWindow(showing: project.id) } label: {
+            Image(systemName: "pencil")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+                .frame(width: 36, height: 32)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .pointerCursor()
-        .accessibilityAddTraits(isInUse ? .isSelected : [])
-    }
-
-    private func smallTextButton(_ title: String) -> some View {
-        Button(title) { companionManager.openProjectsWindow() }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundColor(DS.Colors.textSecondary)
-            .pointerCursor()
+        .help("Edit this project")
+        .accessibilityLabel("Edit this project")
     }
 }

@@ -41,11 +41,14 @@ final class ClickyProjectStore: ObservableObject {
     @Published private(set) var projects: [ClickyProject] = []
     /// The project that is on, if any.
     @Published private(set) var activeProjectID: String?
+    /// The one the projects window should show next.
+    @Published var projectIDToShowInWindow: String?
 
     private let directoryURL: URL
     private let userDefaults: UserDefaults
     private static let activeProjectKey = "activeProjectID"
     private static let lastUsedProjectKey = "lastUsedProjectID"
+    static let nameOfUnnamedProject = "New project"
     static let maximumNotesPerProject = 60
     private static let maximumNoteLength = 300
 
@@ -83,7 +86,7 @@ final class ClickyProjectStore: ObservableObject {
             newID = "p" + String(UUID().uuidString.prefix(4)).lowercased()
         } while projects.contains { $0.id == newID }
         let newProject = ClickyProject(
-            id: newID, name: trimmedName.isEmpty ? "New project" : String(trimmedName.prefix(80)),
+            id: newID, name: trimmedName.isEmpty ? Self.nameOfUnnamedProject : String(trimmedName.prefix(80)),
             goal: goal.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date()
         )
         projects.append(newProject)
@@ -99,12 +102,17 @@ final class ClickyProjectStore: ObservableObject {
         if let newActiveProjectID { userDefaults.set(newActiveProjectID, forKey: Self.lastUsedProjectKey) }
     }
 
+    /// What the panel shows, also while projects are off.
+    var activeOrLastUsedProject: ClickyProject? {
+        let lastUsedProjectID = userDefaults.string(forKey: Self.lastUsedProjectKey)
+        return activeProject ?? projects.first { $0.id == lastUsedProjectID } ?? projects.last
+    }
+
     /// The panel's switch: off is no project, on is the one used last.
     func setProjectsOn(_ shouldBeOn: Bool) {
-        let lastUsedProjectID = activeProjectID ?? userDefaults.string(forKey: Self.lastUsedProjectKey)
+        let projectToUse = activeOrLastUsedProject
         // Remembered here too, for a project that was turned on before this key existed.
-        if let lastUsedProjectID { userDefaults.set(lastUsedProjectID, forKey: Self.lastUsedProjectKey) }
-        let projectToUse = projects.first { $0.id == lastUsedProjectID } ?? projects.last
+        if let projectToUse { userDefaults.set(projectToUse.id, forKey: Self.lastUsedProjectKey) }
         setActiveProject(id: shouldBeOn ? projectToUse?.id : nil)
     }
 

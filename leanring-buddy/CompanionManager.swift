@@ -309,9 +309,17 @@ final class CompanionManager: ObservableObject {
     private var projectNoteSentWithCurrentQuestion: (voiceSession: ObjectIdentifier, note: String)?
     private static let secondsAQuestionWaitsForProjectFiles = 2.5
 
-    func openProjectsWindow() {
+    func openProjectsWindow(showing projectID: String) {
+        projectStore.projectIDToShowInWindow = projectID
         NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
         projectsWindowManager.show(companionManager: self)
+    }
+
+    /// The panel's "Add project": a new one, in use, with its window open to name it.
+    func addProject() {
+        let newProject = projectStore.createProject(name: "", goal: "")
+        projectStore.setActiveProject(id: newProject.id)
+        openProjectsWindow(showing: newProject.id)
     }
 
     private func startKeepingActiveProjectReady() {
