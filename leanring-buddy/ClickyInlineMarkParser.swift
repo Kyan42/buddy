@@ -119,7 +119,7 @@ nonisolated struct ClickyInlineMarkParser {
     static let appRequestTagNames = [
         "feedback",
         "create_project", "use_project", "stop_project", "project_goal", "project_name", "project_note",
-        "focus_files", "read_project_notes", "add_open_file", "read_file", "search_files", "find_files", "add_files",
+        "focus_files", "read_project_notes", "add_open_file", "read_file", "search_files", "find_files", "add_files", "ask_chat", "stop_chats",
     ]
     static let recognizedTagNames = appRequestTagNames + [
         "point", "circle", "underline", "highlight", "arrow", "clear", "board", "draw",
@@ -129,7 +129,7 @@ nonisolated struct ClickyInlineMarkParser {
     /// Tags longer than this are assumed to be broken and dropped.
     private static let maximumTagLength = 300
     /// App requests carry whole sentences in their attributes.
-    private static let maximumAppRequestTagLength = 900
+    private static let maximumAppRequestTagLength = 2500
     /// A drawing snippet longer than this is assumed to be runaway output and dropped.
     private static let maximumDrawSnippetLength = 4000
     private static let drawClosingTag = "</draw>"
