@@ -40,6 +40,7 @@ Go back to the local voice only:
     security delete-generic-password -s buddy-elevenlabs-api-key
 """
 import contextlib
+import itertools
 import json
 import os
 import subprocess
@@ -52,6 +53,7 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import numpy as np
 import requests
+from scipy import signal
 import mlx.core as mx
 from huggingface_hub import snapshot_download
 from mlx_audio.tts.utils import load_model
@@ -76,6 +78,20 @@ ELEVENLABS_TIMEOUT_SECONDS = (2, 4)
 # After a failure, stay on the backup voice for a while instead of making every
 # sentence wait for another failure.
 ELEVENLABS_RETRY_AFTER_SECONDS = 60.0
+
+# Caramel-2 (https://github.com/naklecha/caramel-2, Apache 2.0, by Cloudy): a
+# human-sounding voice that runs on this Mac. Used when its model is downloaded
+# (setup.sh --caramel). Its code is in caramel/, unchanged.
+CARAMEL_REPO = "naklecha/caramel-2"
+CARAMEL_REVISION = "c9d3330b16626cbbf49339387c67386326aed792"
+CARAMEL_FILES = ["config.json", "tokenizer.json", "model.safetensors", "vocoder.safetensors", "voices.safetensors"]
+CARAMEL_SEEDS = (697, 42, 7)
+# It sometimes says one- to four-word lines wrong. Those are listened to by the
+# transcriber before anyone hears them, and made again if the words don't match.
+CARAMEL_WORDS_TO_CHECK = 4
+# One word chooses the voice: caramel-male, caramel-female, elevenlabs or pocket.
+# Read for every sentence, so a change works right away.
+VOICE_CHOICE_FILE = os.path.expanduser("~/.claude/buddy-memory/voice.txt")
 
 startup_began = time.perf_counter()
 
@@ -233,6 +249,86 @@ def start_elevenlabs_speech(text: str):
     return response, first_chunk, audio_chunks
 
 
+caramel_engine = None
+CARAMEL_LOWPASS = signal.firwin(63, 11000, fs=48000)
+
+
+def load_caramel_in_background():
+    global caramel_engine
+    try:
+        weights_path = snapshot_download(CARAMEL_REPO, revision=CARAMEL_REVISION, allow_patterns=CARAMEL_FILES, local_files_only=True)
+    except Exception:
+        return  # not downloaded: the other voices are used
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "caramel"))
+        from pathlib import Path
+        from caramel import CaramelEngine
+        with model_turns.speaking():
+            engine = CaramelEngine(Path(weights_path))
+        for _ in caramel_audio(engine, "Warming up now.", "caramel-2-male", CARAMEL_SEEDS[0]):
+            pass
+        caramel_engine = engine
+    except Exception as loading_error:
+        print(f"caramel failed to load: {loading_error!r}", file=sys.stderr, flush=True)
+
+
+def chosen_voice() -> str:
+    try:
+        with open(VOICE_CHOICE_FILE) as voice_file:
+            return voice_file.read().strip().lower()
+    except OSError:
+        return "caramel-male"
+
+
+def caramel_audio(engine, text: str, voice: str, seed: int):
+    """Caramel's own stream() with a choice of seed, in pieces of 24 kHz audio.
+    Every step takes its own turn on the GPU, so a transcription can go between."""
+    patches = iter(engine._patches(text, voice, seed, 7, "normal", "cosine125_180"))
+    vocoder_state, filter_state, waiting = {}, np.zeros(len(CARAMEL_LOWPASS) - 1), []
+    while True:
+        with model_turns.speaking():
+            patch = next(patches, None)
+            if patch is not None:
+                waiting.append(patch)
+            audio = None
+            if waiting and (patch is None or len(waiting) == 2):
+                audio = np.asarray(engine.vocoder.decode(mx.concatenate(waiting, axis=1), vocoder_state), dtype=np.float32).reshape(-1)
+                waiting = []
+        if audio is not None:
+            # 48 kHz to 24 kHz: every piece has an even number of samples.
+            filtered, filter_state = signal.lfilter(CARAMEL_LOWPASS, 1.0, audio, zi=filter_state)
+            yield filtered[::2]
+        if patch is None:
+            return
+
+
+def words_of(text: str) -> str:
+    return "".join(c for c in text.lower().replace("okay", "ok") if c.isalnum())
+
+
+def transcribe_samples(samples_24khz) -> str:
+    padded = np.concatenate([np.zeros(6000), samples_24khz, np.zeros(6000)])
+    with model_turns.transcribing():
+        result = transcriber_model.generate(mx.array(signal.resample_poly(padded, 2, 3).astype(np.float32)))
+    return str(getattr(result, "text", ""))
+
+
+def caramel_speech(text: str, voice: str):
+    """The sentence as pieces of audio, started before it is returned."""
+    engine = caramel_engine
+    # A capital letter makes short lines noticeably more reliable.
+    text = text[:1].upper() + text[1:]
+    if len(text.split()) > CARAMEL_WORDS_TO_CHECK or transcriber_model is None:
+        pieces = caramel_audio(engine, text, voice, CARAMEL_SEEDS[0])
+        return itertools.chain([next(pieces)], pieces)
+    takes = []
+    for seed in CARAMEL_SEEDS:
+        takes.append(np.concatenate(list(caramel_audio(engine, text, voice, seed))))
+        if words_of(transcribe_samples(takes[-1])) == words_of(text):
+            return iter([takes[-1]])
+    return iter([takes[0]])
+
+
 # Warm-up compiles the MLX kernels so the first real sentence is fast.
 for _ in voice_model.generate(text="Warming up.", stream=True, streaming_interval=STREAMING_INTERVAL_SECONDS):
     pass
@@ -254,6 +350,8 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps({
             "ok": True,
             "transcriberReady": transcriber_model is not None,
+            "caramelReady": caramel_engine is not None,
+            "voice": chosen_voice(),
             "elevenLabsLastError": elevenlabs_last_error,
         }).encode()
         self.send_response(200)
@@ -279,7 +377,23 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        elevenlabs_speech = start_elevenlabs_speech(text_to_speak)
+        voice = chosen_voice()
+        if caramel_engine is not None and voice in ("caramel-male", "caramel-female"):
+            try:
+                pieces = caramel_speech(text_to_speak, voice.replace("caramel-", "caramel-2-"))
+            except Exception as caramel_error:
+                print(f"caramel failed, using another voice: {caramel_error!r}", file=sys.stderr, flush=True)
+            else:
+                self._send_speech_headers("caramel-2")
+                try:
+                    for samples in pieces:
+                        self.wfile.write((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Clicky hung up (the user talked over it).
+                return
+
+        elevenlabs_speech = None if voice == "pocket" else start_elevenlabs_speech(text_to_speak)
         if elevenlabs_speech is not None:
             self._stream_elevenlabs_speech(*elevenlabs_speech)
             return
@@ -377,4 +491,5 @@ def exit_when_parent_closes_stdin():
 
 threading.Thread(target=exit_when_parent_closes_stdin, daemon=True).start()
 threading.Thread(target=load_transcriber_in_background, daemon=True).start()
+threading.Thread(target=load_caramel_in_background, daemon=True).start()
 server.serve_forever()

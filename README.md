@@ -152,6 +152,7 @@ What this project adds: running on the Claude Code CLI instead of API keys, on-d
 Also used:
 
 - [Pocket TTS](https://huggingface.co/mlx-community/pocket-tts) and [Parakeet TDT 0.6B v2](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v2), downloaded at setup under their own licences
+- [Caramel-2](https://github.com/naklecha/caramel-2) by [Cloudy](https://cloudy.so), an optional human-sounding voice. Its licence and notice are in `tts-server/caramel/`
 - [mlx-audio](https://github.com/Blaizzy/mlx-audio)
 - [rough.js](https://roughjs.com), [KaTeX](https://katex.org) and the Caveat font, bundled with the whiteboard. Their licences are in `leanring-buddy/ClickyBoard/ClickyBoard-THIRD-PARTY-LICENSES.txt`.
 

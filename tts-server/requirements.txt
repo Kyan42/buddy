@@ -5,4 +5,6 @@
 #   tts-server/.venv/bin/python -I -c "from huggingface_hub import snapshot_download; snapshot_download('mlx-community/pocket-tts')"
 mlx-audio==0.6.4
 soundfile
+scipy
+pyloudnorm
 requests
