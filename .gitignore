@@ -13,3 +13,4 @@ voice-samples/
 
 # Per-user Xcode state
 xcuserdata/
+__pycache__/
